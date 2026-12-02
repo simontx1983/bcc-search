@@ -67,6 +67,9 @@ final class GroupSearchRepositorySqlTest extends TestCase
         // does exactly this; the groups twin was left behind.
         \BCC\Search\Tests\Support\CoreSibling::require('src/Repositories/ProbesReads.php');
         \BCC\Search\Tests\Support\CoreSibling::require('src/Repositories/PeepSoGroupPrivacy.php');
+        // Topic Halls (F-597): a Hall row's kind is a follow-up read through
+        // bcc-core's PostMetaRepository (its trait bundle, in order).
+        \BCC\Search\Tests\Support\CoreSibling::requireVerifiedReads();
 
         $this->hadWpdb  = array_key_exists('wpdb', $GLOBALS);
         $this->prevWpdb = $GLOBALS['wpdb'] ?? null;
@@ -96,6 +99,21 @@ final class GroupSearchRepositorySqlTest extends TestCase
             /** @var list<array<string,mixed>> */
             public array $rows = [];
 
+            /**
+             * Topic Halls: the post-meta rows the Hall-kind follow-up read
+             * (PostMetaRepository::valuesOrUnknown) gets; the search query
+             * gets $rows. Told apart by the search's own title match.
+             *
+             * @var list<array<string,mixed>>
+             */
+            public array $metaRows = [];
+
+            /** @var list<string> every follow-up meta query, prepared */
+            public array $metaQueries = [];
+
+            /** Topic Halls: make the follow-up read fail, as a driver error does. */
+            public bool $metaFails = false;
+
             /** @var mixed rows of the last query, as OBJECTS like the real wpdb */
             public $last_result = [];
 
@@ -106,6 +124,12 @@ final class GroupSearchRepositorySqlTest extends TestCase
 
             public function prepare(string $query, mixed ...$args): string
             {
+                // The tests assert on the SEARCH query; a Hall-kind follow-up
+                // read is recorded apart so it never masks it.
+                if (!str_contains($query, 'post_title')) {
+                    $this->metaQueries[] = $query;
+                    return $query;
+                }
                 $this->lastQuery = $query;
                 $this->lastArgs  = $args;
                 // GroupSearchRepository only feeds the return value straight
@@ -118,7 +142,7 @@ final class GroupSearchRepositorySqlTest extends TestCase
              */
             public function get_results(string $query, string $output): array
             {
-                return $this->rows;
+                return str_contains($query, 'post_title') ? $this->rows : $this->metaRows;
             }
 
             /**
@@ -138,10 +162,15 @@ final class GroupSearchRepositorySqlTest extends TestCase
              */
             public function query(string $query)
             {
+                if ($this->metaFails && !str_contains($query, 'post_title')) {
+                    $this->last_error  = 'simulated meta read failure';
+                    $this->last_result = [];
+                    return false;
+                }
                 $this->last_error  = '';
                 $this->last_result = array_map(
                     static fn (array $row): object => (object) $row,
-                    $this->rows
+                    str_contains($query, 'post_title') ? $this->rows : $this->metaRows
                 );
 
                 return count($this->last_result);
@@ -247,6 +276,64 @@ final class GroupSearchRepositorySqlTest extends TestCase
 
         self::assertSame([], $dtos);
         self::assertNull($this->wpdb->lastQuery, 'blank query must never reach the DB');
+    }
+
+    /** @return list<array<string, mixed>> three Halls and one holder group */
+    private static function hallRows(): array
+    {
+        $row = static fn (int $id, string $kind): array => [
+            'ID' => $id, 'post_title' => "Group {$id}", 'post_name' => "group-{$id}",
+            'post_excerpt' => '', 'avatar_hash' => '', 'group_kind_raw' => $kind,
+        ];
+
+        return [$row(11, 'hall'), $row(12, 'hall'), $row(13, 'hall'), $row(14, 'holders')];
+    }
+
+    /**
+     * Topic Halls (F-597): each Hall row's kind comes from one follow-up read
+     * of its chain tag and topic, by bcc-trust's rule: a chain tag naming a
+     * chain (a positive id) → chain; else a non-empty topic → topic; else
+     * null. A group that is not a Hall gets no kind and no read.
+     */
+    public function testAHallRowsKindComesFromItsChainTagOrTopic(): void
+    {
+        $this->wpdb->rows     = self::hallRows();
+        $this->wpdb->metaRows = [
+            ['post_id' => 11, 'meta_key' => '_bcc_chain_tag', 'meta_value' => '7'],
+            ['post_id' => 11, 'meta_key' => '_bcc_hall_topic', 'meta_value' => 'defi'],   // a chain tag wins
+            ['post_id' => 12, 'meta_key' => '_bcc_chain_tag', 'meta_value' => '0'],       // names no chain
+            ['post_id' => 12, 'meta_key' => '_bcc_hall_topic', 'meta_value' => 'defi'],
+            ['post_id' => 13, 'meta_key' => '_bcc_hall_topic', 'meta_value' => ''],        // an empty topic
+        ];
+
+        $dtos = GroupSearchRepository::search('group', 20);
+
+        self::assertSame(['chain', 'topic', null, null], array_map(static fn (GroupDTO $d): ?string => $d->hallKind, $dtos));
+        self::assertCount(1, $this->wpdb->metaQueries, 'one follow-up read for the page');
+        self::assertStringContainsString('post_title LIKE', (string) $this->wpdb->lastQuery, 'the search query is still the one recorded');
+    }
+
+    public function testNoHallMeansNoFollowUpRead(): void
+    {
+        $this->wpdb->rows = [self::hallRows()[3]];
+
+        $dtos = GroupSearchRepository::search('group', 20);
+
+        self::assertNull($dtos[0]->hallKind);
+        self::assertSame([], $this->wpdb->metaQueries);
+    }
+
+    /** ⭐ An untrusted follow-up read leaves every Hall's kind null (the neutral label), never a guess. */
+    public function testAnUntrustedFollowUpReadLeavesEveryHallKindNull(): void
+    {
+        $this->wpdb->rows      = self::hallRows();
+        $this->wpdb->metaRows  = [['post_id' => 11, 'meta_key' => '_bcc_chain_tag', 'meta_value' => '7']];
+        $this->wpdb->metaFails = true;
+
+        $dtos = GroupSearchRepository::search('group', 20);
+
+        self::assertCount(4, $dtos, 'the results still come back');
+        self::assertSame([null, null, null, null], array_map(static fn (GroupDTO $d): ?string => $d->hallKind, $dtos));
     }
 
     public function testProjectsRowsIntoDtosWithClampedDescription(): void

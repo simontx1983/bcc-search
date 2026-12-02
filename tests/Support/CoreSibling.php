@@ -112,6 +112,10 @@ final class CoreSibling
         self::requireIfPresent('src/Repositories/ReadsMetaRows.php');
 
         self::require('src/Repositories/UserMetaRepository.php');
+
+        // The post-meta twin (topic Halls, F-597: GroupSearchRepository reads
+        // each Hall row's chain tag and topic through it). Same trait.
+        self::require('src/Repositories/PostMetaRepository.php');
     }
 
     /**
