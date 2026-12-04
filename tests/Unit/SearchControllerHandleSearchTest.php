@@ -255,7 +255,7 @@ final class SearchControllerHandleSearchTest extends TestCase
         $row = $data['results'][0];
         self::assertSame(
             [
-                'page_id', 'page_name', 'page_url', 'avatar_url',
+                'page_id', 'page_name', 'handle', 'page_url', 'avatar_url',
                 'trust_score', 'tier', 'endorsements', 'verified',
                 'is_claim_verified', 'followers', 'category', 'category_slug',
             ],
@@ -263,6 +263,7 @@ final class SearchControllerHandleSearchTest extends TestCase
         );
         self::assertSame(20, $row['page_id']);
         self::assertSame('acme', $row['page_name']);
+        self::assertSame('page-20', $row['handle']);
         // Untyped seed page → 'builder' default → in-app /p/ route.
         self::assertSame('/p/page-20', $row['page_url']);
         self::assertNull($row['trust_score']);
@@ -273,6 +274,20 @@ final class SearchControllerHandleSearchTest extends TestCase
         // no tag, LKG mirror written as normal.
         self::assertArrayNotHasKey('system_degraded', $data);
         self::assertNotEmpty($this->cacheEntriesWithPrefix('search_lkg_'));
+    }
+
+    public function testSameNamePagesKeepTheirDistinctPublicHandles(): void
+    {
+        $this->seedPage(11, 'Node', 'validator');
+        $this->seedPage(12, 'Node', 'validator');
+        SearchRepository::$pagesById[11] = new PageHydratedDTO(11, 'Node', 'node-cosmos', null, null, null, 'validator');
+        SearchRepository::$pagesById[12] = new PageHydratedDTO(12, 'Node', 'node-osmosis', null, null, null, 'validator');
+
+        $data = $this->dispatch('node')->get_data();
+        self::assertIsArray($data);
+        $handles = array_column($data['results'], 'handle', 'page_id');
+        self::assertSame('node-cosmos', $handles[11]);
+        self::assertSame('node-osmosis', $handles[12]);
     }
 
     public function testUnboundTrustEngineIsServedDegradedAndNotMirroredToLkg(): void

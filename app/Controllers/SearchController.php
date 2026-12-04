@@ -931,7 +931,7 @@ class SearchController
      *
      * @param int[] $winnerIds
      * @param array<int, array{total_score: float, reputation_tier: string, ranking_score: float, endorsement_count: int, is_verified: bool, is_claim_verified?: bool, follower_count: int}> $scoresById
-     * @return list<array{page_id: int, page_name: string, page_url: string, avatar_url: string, trust_score: int|null, tier: string|null, endorsements: int, verified: bool, is_claim_verified: bool, followers: int, category: string|null, category_slug: string|null}>
+     * @return list<array{page_id: int, page_name: string, handle: string, page_url: string, avatar_url: string, trust_score: int|null, tier: string|null, endorsements: int, verified: bool, is_claim_verified: bool, followers: int, category: string|null, category_slug: string|null}>
      */
     private function hydrateAndFormat(
         array $winnerIds,
@@ -981,6 +981,7 @@ class SearchController
             $results[] = [
                 'page_id'       => $pid,
                 'page_name'     => $row->title,
+                'handle'        => rawurldecode($row->slug),
                 'page_url'      => $url,
                 'avatar_url'    => $avatar,
                 'trust_score'   => is_array($score) ? (int) $score['total_score'] : null,
