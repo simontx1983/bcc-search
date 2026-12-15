@@ -204,16 +204,26 @@ final class GroupSearchController
         ]);
     }
 
+    /**
+     * Null when the request may proceed, the 429 otherwise. Spent by every
+     * request that needs real work or is refused for its query, but NOT by a
+     * cache hit: the contract says cached read paths never answer 429, so
+     * handle() reads the cache first.
+     */
+    private function rateLimitedResponse(): ?\WP_REST_Response
+    {
+        if (Throttle::allow('search_groups', self::RATE_LIMIT, self::RATE_WINDOW)) {
+            return null;
+        }
+        return new \WP_REST_Response([
+            'code'    => 'bcc_rate_limited',
+            'message' => 'Too many requests. Please wait a few seconds.',
+            'data'    => ['status' => 429],
+        ], 429);
+    }
+
     public function handle(\WP_REST_Request $request): \WP_REST_Response
     {
-        if (!Throttle::allow('search_groups', self::RATE_LIMIT, self::RATE_WINDOW)) {
-            return new \WP_REST_Response([
-                'code'    => 'bcc_rate_limited',
-                'message' => 'Too many requests. Please wait a few seconds.',
-                'data'    => ['status' => 429],
-            ], 429);
-        }
-
         $q     = trim((string) $request->get_param('q'));
         $limit = (int) $request->get_param('limit');
         if ($limit <= 0) {
@@ -222,6 +232,11 @@ final class GroupSearchController
         $limit = max(1, min(self::MAX_LIMIT, $limit));
 
         if (!QueryQualityGate::isSearchable($q)) {
+            // Refused for its query: not a cache hit, so it still spends the
+            // caller's budget, as it always has.
+            if ($limited = $this->rateLimitedResponse()) {
+                return $limited;
+            }
             return new \WP_REST_Response([
                 'results' => [],
                 'meta'    => [
@@ -242,6 +257,11 @@ final class GroupSearchController
         $cached    = wp_cache_get($cache_key, self::CACHE_GROUP);
         if (is_array($cached)) {
             return new \WP_REST_Response($cached);
+        }
+
+        // A miss needs real work: this is where the budget is spent.
+        if ($limited = $this->rateLimitedResponse()) {
+            return $limited;
         }
 
         try {

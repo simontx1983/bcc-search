@@ -318,18 +318,48 @@ final class UserSearchController
         ]);
     }
 
+    /**
+     * Rate limit — same Throttle contract as /search but a distinct bucket
+     * name so the two verticals don't share quota. Null when the request may
+     * proceed, the 429 otherwise.
+     *
+     * Spent by every request that needs real work or is refused for its
+     * query, but NOT by a cache hit: the contract says cached read paths
+     * never answer 429, so handle() reads the cache first.
+     */
+    private function rateLimitedResponse(): ?\WP_REST_Response
+    {
+        if (Throttle::allow('search_users', self::RATE_LIMIT, self::RATE_WINDOW)) {
+            return null;
+        }
+        return new \WP_REST_Response([
+            'code'    => 'bcc_rate_limited',
+            'message' => 'Too many requests. Please wait a few seconds.',
+            'data'    => ['status' => 429],
+        ], 429);
+    }
+
+    /**
+     * The first $limit rows of a cached full answer, with the count the
+     * caller sees. The cache holds the answer at MAX_LIMIT (S-047: one entry
+     * per query and viewer, not one per `limit` value); a request takes its
+     * own prefix of it. Results are already in their final order, so a prefix
+     * is exactly what a smaller `limit` used to produce.
+     *
+     * @param array<mixed> $full
+     * @return array<mixed>
+     */
+    private static function sliceToLimit(array $full, int $limit): array
+    {
+        $results = is_array($full['results'] ?? null) ? array_slice($full['results'], 0, $limit) : [];
+        $meta    = is_array($full['meta'] ?? null) ? $full['meta'] : [];
+        $meta['count'] = count($results);
+
+        return ['results' => $results, 'meta' => $meta];
+    }
+
     public function handle(\WP_REST_Request $request): \WP_REST_Response
     {
-        // Rate limit — same Throttle contract as /search but a distinct
-        // bucket name so the two verticals don't share quota.
-        if (!Throttle::allow('search_users', self::RATE_LIMIT, self::RATE_WINDOW)) {
-            return new \WP_REST_Response([
-                'code'    => 'bcc_rate_limited',
-                'message' => 'Too many requests. Please wait a few seconds.',
-                'data'    => ['status' => 429],
-            ], 429);
-        }
-
         $q_raw = (string) $request->get_param('q');
         $q     = trim($q_raw);
 
@@ -343,6 +373,11 @@ final class UserSearchController
         // stopword, and low-entropy queries short-circuit to an empty
         // response. No DB work, no cache write.
         if (!QueryQualityGate::isSearchable($q)) {
+            // Refused for its query: not a cache hit, so it still spends the
+            // caller's budget, as it always has.
+            if ($limited = $this->rateLimitedResponse()) {
+                return $limited;
+            }
             return new \WP_REST_Response([
                 'results' => [],
                 'meta'    => [
@@ -360,16 +395,28 @@ final class UserSearchController
         // F-430: the generation is folded in too, so a bump makes every
         // prior entry unreachable at once — including the shared anonymous
         // bucket, which is the one many callers read.
+        //
+        // S-047: `limit` is NOT in the key. The entry holds the answer at
+        // MAX_LIMIT and each request slices its own prefix (sliceToLimit), so
+        // a client that asks for 5, 10 and 20 as it types costs one expensive
+        // matching and privacy pass, not three. The viewer stays in the key,
+        // and what an entry holds is at most what the same viewer could
+        // already read by asking for limit=MAX_LIMIT.
         $viewerId  = get_current_user_id();
         $cache_key = 'user_search_' . self::getGeneration()
-            . '_' . md5(mb_strtolower($q) . '|' . $limit . '|v' . $viewerId);
+            . '_' . md5(mb_strtolower($q) . '|v' . $viewerId);
         $cached    = wp_cache_get($cache_key, self::CACHE_GROUP);
         if (is_array($cached)) {
-            return new \WP_REST_Response($cached);
+            return new \WP_REST_Response(self::sliceToLimit($cached, $limit));
+        }
+
+        // A miss needs real work: this is where the budget is spent.
+        if ($limited = $this->rateLimitedResponse()) {
+            return $limited;
         }
 
         try {
-            $response = (new UserSearchService())->search($q, $limit, $viewerId);
+            $response = (new UserSearchService())->search($q, self::MAX_LIMIT, $viewerId);
         } catch (\RuntimeException $e) {
             if (class_exists('\\BCC\\Core\\Log\\Logger')) {
                 \BCC\Core\Log\Logger::error('[bcc-search] user search failed', [
@@ -409,6 +456,6 @@ final class UserSearchController
 
         wp_cache_set($cache_key, $response, self::CACHE_GROUP, self::CACHE_TTL);
 
-        return new \WP_REST_Response($response);
+        return new \WP_REST_Response(self::sliceToLimit($response, $limit));
     }
 }
