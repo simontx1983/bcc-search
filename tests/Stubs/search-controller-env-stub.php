@@ -192,6 +192,11 @@ namespace BCC\Search\Repositories {
 
             public static bool $searchCalled = false;
 
+            /** Fault injection: the matching reads fail like a $wpdb error. */
+            public static bool $searchThrows   = false;
+            public static bool $hydrateThrows  = false;
+            public static bool $fallbackThrows = false;
+
             /** @var array{0: string, 1: string, 2: int, 3: string}|null [q, type, cap, pageType] */
             public static ?array $lastSearchArgs = null;
 
@@ -222,6 +227,9 @@ namespace BCC\Search\Repositories {
             {
                 self::$searchCalled   = true;
                 self::$lastSearchArgs = [$query, $type, $cap, $pageType];
+                if (self::$searchThrows) {
+                    throw new \RuntimeException('stub: searchCandidates failure');
+                }
                 $pool = self::$candidates;
                 if ($pageType !== '') {
                     $pool = array_values(array_filter(
@@ -247,6 +255,9 @@ namespace BCC\Search\Repositories {
             public static function hydratePages(array $ids): array
             {
                 self::$hydrateCalls[] = array_values($ids);
+                if (self::$hydrateThrows) {
+                    throw new \RuntimeException('stub: hydratePages failure');
+                }
                 $out = [];
                 foreach (array_slice($ids, 0, 50) as $id) {
                     if (isset(self::$pagesById[$id])) {
@@ -268,6 +279,9 @@ namespace BCC\Search\Repositories {
             /** @return int[] */
             public static function getFallbackPageIds(int $limit): array
             {
+                if (self::$fallbackThrows) {
+                    throw new \RuntimeException('stub: fallback failure');
+                }
                 return array_slice(self::$fallbackIds, 0, $limit);
             }
 
@@ -285,6 +299,9 @@ namespace BCC\Search\Repositories {
                 self::$pagesById       = [];
                 self::$hydrateCalls    = [];
                 self::$fallbackIds     = [];
+                self::$searchThrows    = false;
+                self::$hydrateThrows   = false;
+                self::$fallbackThrows  = false;
             }
         }
     }
