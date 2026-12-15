@@ -246,6 +246,56 @@ final class SearchControllerHandleSearchTest extends TestCase
         self::assertSame(self::resultPageIds($warm), self::resultPageIds($hit));
     }
 
+    // ── The login bucket of the key is what keeps a member's answer from a visitor ──
+
+    /** @return array<string, array{0: bool}> primed-as-logged-in => ... */
+    public static function loginBuckets(): array
+    {
+        return [
+            'primed logged out, asked logged in' => [false],
+            'primed logged in, asked logged out' => [true],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('loginBuckets')]
+    public function testASearchAnswerPrimedForOneLoginStateIsNotAHitForTheOther(bool $primedLoggedIn): void
+    {
+        TestCacheStore::$loggedIn = $primedLoggedIn;
+        $this->seedPage(1, 'Acme');
+        self::assertSame(200, $this->dispatch('acme')->get_status());
+
+        // Same query, opposite login state, nothing but the limiter denying:
+        // a hit would answer 200 from the other audience's entry. It must be
+        // a cold request, which the limiter refuses.
+        TestCacheStore::$loggedIn = !$primedLoggedIn;
+        Throttle::$allow          = false;
+        SearchRepository::$searchCalled = false;
+
+        self::assertSame(429, $this->dispatch('acme')->get_status());
+        self::assertFalse(SearchRepository::$searchCalled);
+
+        // Anti-vacuity: the primed audience itself still gets its own hit.
+        TestCacheStore::$loggedIn = $primedLoggedIn;
+        self::assertSame(200, $this->dispatch('acme')->get_status());
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('loginBuckets')]
+    public function testATrendingAnswerPrimedForOneLoginStateIsNotAHitForTheOther(bool $primedLoggedIn): void
+    {
+        SearchRepository::$fallbackIds = [1];
+        $this->seedPage(1, 'Alpha');
+        TestCacheStore::$loggedIn = $primedLoggedIn;
+        $controller = new SearchController();
+        self::assertSame(200, $controller->handle_search(new \WP_REST_Request(['trending' => '1']))->get_status());
+
+        TestCacheStore::$loggedIn = !$primedLoggedIn;
+        Throttle::$allow          = false;
+        self::assertSame(429, $controller->handle_search(new \WP_REST_Request(['trending' => '1']))->get_status());
+
+        TestCacheStore::$loggedIn = $primedLoggedIn;
+        self::assertSame(200, $controller->handle_search(new \WP_REST_Request(['trending' => '1']))->get_status());
+    }
+
     public function testAColdTrendingRequestStillAnswers429WhenTheLimiterDenies(): void
     {
         Throttle::$allow = false;

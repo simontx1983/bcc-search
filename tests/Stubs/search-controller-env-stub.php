@@ -43,13 +43,17 @@ namespace BCC\Search\Tests\Stubs {
         /** @var array<string, mixed> */
         public static array $options = [];
 
+        /** What is_user_logged_in() answers; the login bucket of the cache key follows it. */
+        public static bool $loggedIn = false;
+
         /** @var array<string, mixed> */
         public static array $transients = [];
 
         public static function reset(): void
         {
-            self::$cache   = [];
-            self::$options = [];
+            self::$cache    = [];
+            self::$options  = [];
+            self::$loggedIn = false;
             // Keep the "no persistent object cache" hourly warning
             // permanently suppressed — otherwise every rebuild-path test
             // would emit an error_log() line.
@@ -443,7 +447,7 @@ namespace {
     if (!function_exists('is_user_logged_in')) {
         function is_user_logged_in(): bool
         {
-            return false;
+            return TestCacheStore::$loggedIn;
         }
     }
 
