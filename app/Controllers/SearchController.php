@@ -362,6 +362,18 @@ class SearchController
 
     public function handle_search(\WP_REST_Request $request): \WP_REST_Response
     {
+        // A FRESH cached answer is served before the throttle is touched:
+        // the contract says cached read paths never answer 429, and a
+        // limiter that is exhausted (or down) must not turn a warm hit into
+        // a refusal. Only requests that need real work spend the budget.
+        // Anything that is not a clean fresh hit (stale entry, junk or
+        // out-of-range query, bad kind, miss) falls through to the unchanged
+        // flow below, throttle first.
+        $freshHit = $this->freshCachedAnswer($request);
+        if ($freshHit !== null) {
+            return new \WP_REST_Response($freshHit);
+        }
+
         // Rate limiting by client IP.
         // Delegates to bcc-core's Throttle which tries trust-engine's atomic
         // RateLimiter first, then ext object cache, then transients.
@@ -484,21 +496,11 @@ class SearchController
         // stale-while-revalidate pattern can serve old data while one
         // worker rebuilds the entry.
         $cache_version = self::getCacheVersion();
-        // Visibility-bucket: logged-in vs logged-out. PeepSo can gate
-        // certain pages/categories by login state via visibility ACL;
-        // if that ACL applies, a member's primed cache would otherwise
-        // leak to a non-member hitting the same $q/$type. Separating
-        // buckets prevents cross-audience cache poisoning regardless of
-        // whether the site currently enables closed pages.
-        $visibility_bucket = is_user_logged_in() ? 'in' : 'out';
-        $key_fingerprint   = mb_strtolower($q) . '|' . mb_strtolower($type) . '|' . $visibility_bucket;
-        // A kind-filtered answer is a different answer (F-589). Appended
-        // only when set, so the unfiltered keys (and their LKG) are the
-        // ones already in the cache.
-        if ($kind !== '') {
-            $key_fingerprint .= '|kind:' . $kind;
-        }
-        $cache_key         = 'search_' . md5($key_fingerprint . '|' . $cache_version);
+        // The fingerprint carries a logged-in vs logged-out bucket (see
+        // searchKeyFingerprint) so a member's primed cache is never served
+        // to a visitor.
+        $key_fingerprint   = self::searchKeyFingerprint($q, $type, $kind);
+        $cache_key         = self::searchCacheKey($key_fingerprint, $cache_version);
         // LKG: identical fingerprint, content version omitted so it
         // survives version bumps (cold-miss losers / enrichment failures
         // serve a 200 instead of a 503). It IS scoped by the LKG
@@ -619,7 +621,7 @@ class SearchController
                         'error' => $e->getMessage(),
                     ]);
                 }
-                return $this->breakerTrippedResponse($lkg_key);
+                return $this->staleOrBreakerTrippedResponse($cached, $lkg_key);
             }
 
             if (empty($candidate_rows)) {
@@ -757,7 +759,7 @@ class SearchController
                         'error' => $e->getMessage(),
                     ]);
                 }
-                return $this->breakerTrippedResponse($lkg_key);
+                return $this->staleOrBreakerTrippedResponse($cached, $lkg_key);
             }
 
             $response = [
@@ -1160,7 +1162,7 @@ class SearchController
         // pages from logged-out callers, so a member priming this cache
         // must not leak member-only pages to a non-member (or vice versa).
         $visibility_bucket = is_user_logged_in() ? 'in' : 'out';
-        $cache_key         = 'trending_' . $visibility_bucket . '_' . $cache_version;
+        $cache_key         = self::trendingCacheKey($cache_version);
         // LKG generation-scoped so a page flipped to secret can't linger
         // in the trending LKG mirror across a visibility change (mirrors
         // the search path). Built LAZILY — the generation read is a
@@ -1238,7 +1240,7 @@ class SearchController
                         'error' => $e->getMessage(),
                     ]);
                 }
-                return $this->breakerTrippedResponse($lkg_key);
+                return $this->staleOrBreakerTrippedResponse($cached, $lkg_key);
             }
 
             // Fast path: trust-engine read model for trending pages.
@@ -1303,7 +1305,7 @@ class SearchController
                             'error' => $e->getMessage(),
                         ]);
                     }
-                    return $this->breakerTrippedResponse($lkg_key);
+                    return $this->staleOrBreakerTrippedResponse($cached, $lkg_key);
                 }
 
                 if (!empty($candidate_ids)) {
@@ -1343,7 +1345,7 @@ class SearchController
                         'error' => $e->getMessage(),
                     ]);
                 }
-                return $this->breakerTrippedResponse($lkg_key);
+                return $this->staleOrBreakerTrippedResponse($cached, $lkg_key);
             }
 
             $response = [
@@ -1722,6 +1724,114 @@ class SearchController
     }
 
     /**
+     * The same-fingerprint cache wrapper's data when it is a usable array
+     * (stale or fresh), else null. The wrapper is `['data' => ..., 'expires_at' => ...]`.
+     *
+     * @return array<mixed>|null
+     */
+    private static function cachedData(mixed $cached): ?array
+    {
+        if (is_array($cached) && isset($cached['data']) && is_array($cached['data'])) {
+            return $cached['data'];
+        }
+        return null;
+    }
+
+    /**
+     * A rebuild that failed after this request won the lock: serve the stale
+     * entry already in hand (at most one stale buffer old, about 90 s)
+     * before reaching for the hour-old LKG mirror or a 503. Same preference
+     * order the enrichment-failure branch already uses.
+     *
+     * @param mixed $cached the version-scoped cache wrapper read earlier this request
+     */
+    private function staleOrBreakerTrippedResponse(mixed $cached, string $lkg_key): \WP_REST_Response
+    {
+        $stale = self::cachedData($cached);
+        if ($stale !== null) {
+            return new \WP_REST_Response($stale);
+        }
+        return $this->breakerTrippedResponse($lkg_key);
+    }
+
+    /**
+     * The fingerprint a search answer is cached under: query, category,
+     * login bucket and (only when set) kind (F-589). The kind is appended
+     * only when set, so the unfiltered keys (and their LKG) are the ones
+     * already in the cache.
+     *
+     * The login bucket separates members from visitors: PeepSo can gate
+     * certain pages by login state, so a member's primed entry must never
+     * be served to a visitor.
+     */
+    private static function searchKeyFingerprint(string $q, string $type, string $kind): string
+    {
+        $bucket      = is_user_logged_in() ? 'in' : 'out';
+        $fingerprint = mb_strtolower($q) . '|' . mb_strtolower($type) . '|' . $bucket;
+        if ($kind !== '') {
+            $fingerprint .= '|kind:' . $kind;
+        }
+        return $fingerprint;
+    }
+
+    /** The version-scoped cache key for a fingerprint from searchKeyFingerprint(). */
+    private static function searchCacheKey(string $fingerprint, int $cacheVersion): string
+    {
+        return 'search_' . md5($fingerprint . '|' . $cacheVersion);
+    }
+
+    /**
+     * A FRESH cached answer for this request, or null when the request has
+     * to take the normal (throttled) path. Pure reads: no throttle, no
+     * lock, no repository, and nothing written.
+     *
+     * Returns null, never an answer, for everything the normal flow answers
+     * itself: an invalid kind (400), a query outside 2..100 characters or
+     * one the quality gate refuses (those never reach the search cache), a
+     * missing or stale entry. The key is the one the normal flow builds
+     * (same helpers, same content version), so a content change that bumps
+     * the version also ends the hit.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function freshCachedAnswer(\WP_REST_Request $request): ?array
+    {
+        $kindParam = $request->get_param('kind');
+        $kind      = is_string($kindParam) ? $kindParam : '';
+        if ($kind !== '' && !isset(self::KIND_TO_PAGE_TYPE[$kind])) {
+            return null;
+        }
+
+        if ($request->get_param('trending') === '1') {
+            $cached = wp_cache_get(self::trendingCacheKey(self::getCacheVersion()), self::CACHE_GROUP);
+        } else {
+            $q   = trim((string) $request->get_param('q'));
+            $qLen = mb_strlen($q);
+            if ($qLen < 2 || $qLen > 100 || !QueryQualityGate::isSearchable($q)) {
+                return null;
+            }
+            $type   = trim((string) $request->get_param('type'));
+            $key    = self::searchCacheKey(
+                self::searchKeyFingerprint($q, $type, $kind),
+                self::getCacheVersion()
+            );
+            $cached = wp_cache_get($key, self::CACHE_GROUP);
+        }
+
+        $data = self::cachedData($cached);
+        if ($data === null || !is_array($cached) || !isset($cached['expires_at']) || time() >= $cached['expires_at']) {
+            return null;
+        }
+        return $data;
+    }
+
+    /** The version-scoped cache key of the trending list for the caller's login bucket. */
+    private static function trendingCacheKey(int $cacheVersion): string
+    {
+        return 'trending_' . (is_user_logged_in() ? 'in' : 'out') . '_' . $cacheVersion;
+    }
+
+    /**
      * Build the "breaker tripped — serve LKG or 503" response.
      *
      * Shared by the search and trending paths so both endpoints respond
@@ -1750,7 +1860,7 @@ class SearchController
         return new \WP_REST_Response(
             [
                 'code'    => 'bcc_upstream_unavailable',
-                'message' => 'Search is temporarily rate-limited. Please retry shortly.',
+                'message' => 'Search is temporarily unavailable. Please retry shortly.',
                 'data'    => ['status' => 503],
             ],
             503,

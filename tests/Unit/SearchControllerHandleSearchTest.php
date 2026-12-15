@@ -164,6 +164,232 @@ final class SearchControllerHandleSearchTest extends TestCase
         self::assertFalse(SearchRepository::$searchCalled);
     }
 
+    // ── A cached read never spends the rate-limit budget (contract §1.4.4) ──
+
+    public function testAWarmCacheHitIsServedWhileTheLimiterDeniesEverything(): void
+    {
+        $this->seedPage(1, 'Acme');
+        $warm = $this->dispatch('acme');
+        self::assertSame(200, $warm->get_status());
+        self::assertSame([1], self::resultPageIds($warm));
+
+        Throttle::$allow                = false;
+        SearchRepository::$searchCalled = false;
+
+        $hit = $this->dispatch('acme');
+
+        self::assertSame(200, $hit->get_status(), 'a warm hit must not answer 429');
+        self::assertSame([1], self::resultPageIds($hit));
+        self::assertFalse(SearchRepository::$searchCalled, 'a hit does no repository work');
+    }
+
+    public function testAColdRequestStillAnswers429WhenTheLimiterDenies(): void
+    {
+        $this->seedPage(1, 'Acme');
+        $this->dispatch('acme');                     // warms "acme" only
+
+        Throttle::$allow = false;
+
+        $cold = $this->dispatch('zzzbeta');          // a different, cold query
+
+        self::assertSame(429, $cold->get_status());
+        self::assertFalse(SearchRepository::$searchCalled === true && SearchRepository::$lastSearchArgs[0] === 'zzzbeta');
+    }
+
+    public function testACachedAnswerIsNotSharedAcrossKinds(): void
+    {
+        $this->seedPage(1, 'Acme', 'validator');
+        $this->dispatch('acme');                     // warms the unfiltered key only
+
+        Throttle::$allow = false;
+
+        // The kind-filtered answer is a different cache key: a miss, so it
+        // spends the budget and is refused.
+        self::assertSame(429, $this->dispatch('acme', '', 'validator')->get_status());
+    }
+
+    public function testAStaleEntryIsNotAHitSoItStillSpendsTheBudget(): void
+    {
+        $this->seedPage(1, 'Acme');
+        $this->dispatch('acme');
+        $this->ageSearchEntries();
+
+        Throttle::$allow = false;
+
+        self::assertSame(429, $this->dispatch('acme')->get_status());
+    }
+
+    public function testAnInvalidKindIsStillThrottledBeforeItsAnswer(): void
+    {
+        $this->seedPage(1, 'Acme');
+        $this->dispatch('acme');
+
+        Throttle::$allow = false;
+
+        // Unknown kind never matches a cache key; it is a bad request that
+        // spends the caller's budget (429 first), as before.
+        self::assertSame(429, $this->dispatch('acme', '', 'member')->get_status());
+    }
+
+    public function testAWarmTrendingHitIsServedWhileTheLimiterDeniesEverything(): void
+    {
+        SearchRepository::$fallbackIds = [1, 2];
+        $this->seedPage(1, 'Alpha');
+        $this->seedPage(2, 'Beta');
+        $warm = (new SearchController())->handle_search(new \WP_REST_Request(['trending' => '1']));
+        self::assertSame(200, $warm->get_status());
+
+        Throttle::$allow = false;
+        $hit = (new SearchController())->handle_search(new \WP_REST_Request(['trending' => '1']));
+
+        self::assertSame(200, $hit->get_status());
+        self::assertSame(self::resultPageIds($warm), self::resultPageIds($hit));
+    }
+
+    // ── The login bucket of the key is what keeps a member's answer from a visitor ──
+
+    /** @return array<string, array{0: bool}> primed-as-logged-in => ... */
+    public static function loginBuckets(): array
+    {
+        return [
+            'primed logged out, asked logged in' => [false],
+            'primed logged in, asked logged out' => [true],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('loginBuckets')]
+    public function testASearchAnswerPrimedForOneLoginStateIsNotAHitForTheOther(bool $primedLoggedIn): void
+    {
+        TestCacheStore::$loggedIn = $primedLoggedIn;
+        $this->seedPage(1, 'Acme');
+        self::assertSame(200, $this->dispatch('acme')->get_status());
+
+        // Same query, opposite login state, nothing but the limiter denying:
+        // a hit would answer 200 from the other audience's entry. It must be
+        // a cold request, which the limiter refuses.
+        TestCacheStore::$loggedIn = !$primedLoggedIn;
+        Throttle::$allow          = false;
+        SearchRepository::$searchCalled = false;
+
+        self::assertSame(429, $this->dispatch('acme')->get_status());
+        self::assertFalse(SearchRepository::$searchCalled);
+
+        // Anti-vacuity: the primed audience itself still gets its own hit.
+        TestCacheStore::$loggedIn = $primedLoggedIn;
+        self::assertSame(200, $this->dispatch('acme')->get_status());
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('loginBuckets')]
+    public function testATrendingAnswerPrimedForOneLoginStateIsNotAHitForTheOther(bool $primedLoggedIn): void
+    {
+        SearchRepository::$fallbackIds = [1];
+        $this->seedPage(1, 'Alpha');
+        TestCacheStore::$loggedIn = $primedLoggedIn;
+        $controller = new SearchController();
+        self::assertSame(200, $controller->handle_search(new \WP_REST_Request(['trending' => '1']))->get_status());
+
+        TestCacheStore::$loggedIn = !$primedLoggedIn;
+        Throttle::$allow          = false;
+        self::assertSame(429, $controller->handle_search(new \WP_REST_Request(['trending' => '1']))->get_status());
+
+        TestCacheStore::$loggedIn = $primedLoggedIn;
+        self::assertSame(200, $controller->handle_search(new \WP_REST_Request(['trending' => '1']))->get_status());
+    }
+
+    public function testAColdTrendingRequestStillAnswers429WhenTheLimiterDenies(): void
+    {
+        Throttle::$allow = false;
+
+        $cold = (new SearchController())->handle_search(new \WP_REST_Request(['trending' => '1']));
+
+        self::assertSame(429, $cold->get_status());
+    }
+
+    // ── A failed rebuild serves the stale entry in hand (S-046) ────────
+
+    /**
+     * Age every search/trending answer wrapper so it reads as stale, and
+     * mark its body so a test can tell it from the LKG mirror.
+     */
+    private function ageSearchEntries(): void
+    {
+        foreach (TestCacheStore::$cache['bcc_search'] ?? [] as $key => $value) {
+            if (is_array($value) && isset($value['expires_at'], $value['data'])) {
+                TestCacheStore::$cache['bcc_search'][$key]['expires_at'] = time() - 10;
+                TestCacheStore::$cache['bcc_search'][$key]['data']       = ['results' => [['page_id' => 777]], 'categories' => []];
+            }
+        }
+    }
+
+    public function testAFailedCandidateQueryServesTheStaleEntryBeforeLkg(): void
+    {
+        $this->seedPage(1, 'Acme');
+        $this->dispatch('acme');                     // writes the wrapper AND the LKG mirror
+        $this->ageSearchEntries();
+        SearchRepository::$searchThrows = true;
+
+        $response = $this->dispatch('acme');
+
+        self::assertSame(200, $response->get_status());
+        self::assertSame([777], self::resultPageIds($response), 'the stale entry in hand, not the LKG mirror');
+        $data = $response->get_data();
+        self::assertIsArray($data);
+        self::assertArrayNotHasKey('stale', $data);
+    }
+
+    public function testAFailedHydrateServesTheStaleEntryBeforeLkg(): void
+    {
+        $this->seedPage(1, 'Acme');
+        $this->dispatch('acme');
+        $this->ageSearchEntries();
+        SearchRepository::$hydrateThrows = true;
+
+        self::assertSame([777], self::resultPageIds($this->dispatch('acme')));
+    }
+
+    public function testAFailedRebuildWithNoStaleEntryStillFallsBackToLkgThenA503(): void
+    {
+        $this->seedPage(1, 'Acme');
+        $this->dispatch('acme');
+        // Drop the wrapper but keep the LKG mirror: nothing stale in hand.
+        foreach (array_keys($this->cacheEntriesWithPrefix('search_')) as $key) {
+            if (!str_starts_with($key, 'search_lkg_')) {
+                unset(TestCacheStore::$cache['bcc_search'][$key]);
+            }
+        }
+        SearchRepository::$searchThrows = true;
+
+        $lkg = $this->dispatch('acme');
+        self::assertSame(200, $lkg->get_status());
+        $data = $lkg->get_data();
+        self::assertIsArray($data);
+        self::assertTrue($data['stale']);
+
+        // No LKG either: a 503 whose message does not claim a rate limit.
+        TestCacheStore::$cache['bcc_search'] = [];
+        $down = $this->dispatch('acme');
+        self::assertSame(503, $down->get_status());
+        $body = $down->get_data();
+        self::assertIsArray($body);
+        self::assertSame('bcc_upstream_unavailable', $body['code']);
+        self::assertStringNotContainsString('rate-limited', (string) $body['message']);
+    }
+
+    public function testAFailedTrendingRebuildServesTheStaleEntry(): void
+    {
+        SearchRepository::$fallbackIds = [1];
+        $this->seedPage(1, 'Alpha');
+        $controller = new SearchController();
+        $controller->handle_search(new \WP_REST_Request(['trending' => '1']));
+        $this->ageSearchEntries();
+        SearchRepository::$hydrateThrows = true;
+
+        $response = $controller->handle_search(new \WP_REST_Request(['trending' => '1']));
+
+        self::assertSame(200, $response->get_status());
+        self::assertSame([777], self::resultPageIds($response));
+    }
+
     // ── Empty-result short-circuits (contract v1.46 shape) ─────────────
 
     public function testUnknownTypeShortCircuitsWithEmptyCategories(): void
