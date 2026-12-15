@@ -458,6 +458,18 @@ namespace {
         };
     }
 
+    // A stand-in for WordPress's remove_accents(), which UserSearchRepository's
+    // fold calls and a request always has. Only the Latin letters the tests use.
+    if (!function_exists('remove_accents')) {
+        function remove_accents(string $text, string $locale = ''): string
+        {
+            return strtr($text, [
+                'é' => 'e', 'É' => 'E', 'á' => 'a', 'Á' => 'A', 'ñ' => 'n', 'Ñ' => 'N',
+                'ö' => 'o', 'Ö' => 'O', 'ü' => 'u', 'Ü' => 'U',
+            ]);
+        }
+    }
+
     if (!function_exists('cache_users')) {
         /** @param list<int> $ids */
         function cache_users(array $ids): void {}
