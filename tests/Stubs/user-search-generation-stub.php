@@ -39,6 +39,18 @@ namespace BCC\Search\Tests\Stubs {
         /** F-432: when set, UserSearchService::search() throws a RuntimeException with this message. */
         public static ?string $serviceThrows = null;
 
+        /** S-050a: what Throttle::allow() answers. */
+        public static bool $throttleAllow = true;
+
+        /** S-047: how many rows the fake user search returns at most (before its own $limit cut). */
+        public static int $serviceResultCount = 1;
+
+        /** @var list<array{string, int, int}> [query, limit, viewer] of each UserSearchService::search() call */
+        public static array $serviceCalls = [];
+
+        /** @var list<array{string, int}> [query, limit] of each GroupSearchService::search() call */
+        public static array $groupCalls = [];
+
         public static function reset(): void
         {
             self::$cache   = [];
@@ -48,6 +60,10 @@ namespace BCC\Search\Tests\Stubs {
             self::$getKeys = [];
             self::$viewerId = 0;
             self::$serviceThrows = null;
+            self::$throttleAllow = true;
+            self::$serviceResultCount = 1;
+            self::$serviceCalls = [];
+            self::$groupCalls = [];
         }
 
         /** Every callback registered for $hook. */
@@ -87,7 +103,7 @@ namespace BCC\Core\Security {
         {
             public static function allow(string $action, int $limit, int $window): bool
             {
-                return true;
+                return \BCC\Search\Tests\Stubs\UserSearchGenStore::$throttleAllow;
             }
         }
     }
@@ -103,11 +119,31 @@ namespace BCC\Search\Services {
             /** @return array<string, mixed> */
             public function search(string $q, int $limit, int $viewerId): array
             {
+                UserSearchGenStore::$serviceCalls[] = [$q, $limit, $viewerId];
                 if (UserSearchGenStore::$serviceThrows !== null) {
                     throw new \RuntimeException(UserSearchGenStore::$serviceThrows);
                 }
+                $results = [];
+                for ($i = 1; $i <= min(UserSearchGenStore::$serviceResultCount, $limit); $i++) {
+                    $results[] = ['id' => $i, 'handle' => $i === 1 ? 'alice' : 'user' . $i];
+                }
                 return [
-                    'results' => [['id' => 1, 'handle' => 'alice']],
+                    'results' => $results,
+                    'meta'    => ['count' => count($results), 'query' => $q],
+                ];
+            }
+        }
+    }
+
+    if (!class_exists('BCC\Search\Services\GroupSearchService', false)) {
+        final class GroupSearchService
+        {
+            /** @return array<string, mixed> */
+            public function search(string $q, int $limit): array
+            {
+                UserSearchGenStore::$groupCalls[] = [$q, $limit];
+                return [
+                    'results' => [['id' => 9, 'name' => 'Group']],
                     'meta'    => ['count' => 1, 'query' => $q],
                 ];
             }

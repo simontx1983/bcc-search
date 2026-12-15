@@ -33,7 +33,12 @@ final class UserSearchRepositoryPrivacyTest extends TestCase
     {
         // No PeepSoUserSearch stub loaded in this process.
         self::assertFalse(class_exists('PeepSoUserSearch'));
-        self::assertSame([], UserSearchRepository::search('alice', 20, 0));
+
+        // S-048: "could not search", not "nobody matched". An empty list here
+        // was cached by the controller for 45 s; the throw is its 503.
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('PeepSoUserSearch is not loaded');
+        UserSearchRepository::search('alice', 20, 0);
     }
 
     public function testRoutesThroughPeepSoUserSearchAndForwardsViewerId(): void

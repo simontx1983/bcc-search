@@ -62,7 +62,9 @@ final class UserSearchRepository
     public static function search(string $query, int $limit = self::DEFAULT_LIMIT, int $viewerId = 0): array
     {
         $query = trim($query);
-        if ($query === '') {
+        // A query of nothing but `@` has no needle left once the sigil is
+        // stripped (see the filter below): nothing to match, nothing to ask.
+        if (ltrim($query, '@') === '') {
             return [];
         }
 
@@ -70,8 +72,16 @@ final class UserSearchRepository
 
         // Fail closed when PeepSo (and therefore the privacy filter set) is
         // unavailable — never fall back to a privacy-blind wp_users scan.
+        //
+        // S-048: and say so. An empty list here read as "nobody matched" and
+        // the controller cached it for CACHE_TTL; a missing dependency is
+        // "could not search", the same answer a matching or privacy read that
+        // did not run already gets (the 503 UserSearchController sends,
+        // never cached).
         if (!class_exists('PeepSoUserSearch')) {
-            return [];
+            throw new \RuntimeException(
+                'UserSearchRepository::search: PeepSoUserSearch is not loaded, so the privacy filter cannot run'
+            );
         }
 
         // ⛔ The raw query NEVER reaches PeepSo's own search (F-302 review).
@@ -110,7 +120,14 @@ final class UserSearchRepository
         // about the person. Since F-302 the matcher itself never looks at
         // the login or email, so this is defence in depth: it still drops a
         // row if a future matcher change lets a login-/email-only hit in.
-        $needle = mb_strtolower(trim($query));
+        //
+        // S-049: the SAME needle the matcher used. bcc-trust's matcher drops
+        // a leading `@` for the handle lookup and compares on the database
+        // collation (case- and accent-insensitive), so it returns "@alice"
+        // for alice and "jose" for "José". This filter then dropped them:
+        // the `@` was part of the needle and "é" is not "e" to a code-point
+        // substring test. Same rule on both sides now (see foldForMatch).
+        $needle = self::foldForMatch(ltrim(trim($query), '@'));
 
         $dtos = [];
         foreach ($userIds as $userId) {
@@ -156,7 +173,7 @@ final class UserSearchRepository
             // candidate through it, and a first-name match then kept them,
             // so "alice" found the renamed alice→bob.
             $publicFields = $nameHidden ? [$handle] : [$displayName, $handle];
-            if ($needle !== '' && !self::matchesPublicField($needle, $publicFields)) {
+            if (!self::matchesPublicField($needle, $publicFields)) {
                 continue;
             }
 
@@ -301,9 +318,13 @@ final class UserSearchRepository
     {
         $matcher = '\\BCC\\Trust\\Core\\Support\\MemberSearchCandidates';
         // Fail closed without PeepSo too, like search(): never return ids
-        // the privacy filter set did not see.
+        // the privacy filter set did not see. S-048: a missing matcher or
+        // PeepSo is "could not search" (thrown, so a 503 that is not cached),
+        // not "nobody matched".
         if (!class_exists($matcher) || !class_exists('PeepSoUserSearch')) {
-            return [];
+            throw new \RuntimeException(
+                'UserSearchRepository::handleOrNameMatches: the member matcher or PeepSoUserSearch is not loaded'
+            );
         }
 
         // F-432: fail closed, the third argument. A matching read that did
@@ -490,11 +511,34 @@ final class UserSearchRepository
     private static function matchesPublicField(string $needle, array $fields): bool
     {
         foreach ($fields as $field) {
-            if ($field !== '' && mb_stripos($field, $needle) !== false) {
+            if ($field !== '' && mb_strpos(self::foldForMatch($field), $needle) !== false) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Case- and accent-insensitive form of a string, for the defence-in-depth
+     * filter only (it never reaches a response). Mirrors what the matcher's
+     * database collation does for Latin text: "José" and "jose" fold to the
+     * same string. WordPress's own remove_accents() when it exists (always,
+     * in a request: it needs no extension), else intl's decomposition with
+     * the combining marks dropped, else lowercase only (the old behaviour).
+     */
+    private static function foldForMatch(string $text): string
+    {
+        $folded = mb_strtolower($text);
+        if (function_exists('remove_accents')) {
+            return mb_strtolower(remove_accents($folded));
+        }
+        if (class_exists('\\Normalizer')) {
+            $decomposed = \Normalizer::normalize($folded, \Normalizer::FORM_D);
+            if (is_string($decomposed)) {
+                return (string) preg_replace('/\p{Mn}+/u', '', $decomposed);
+            }
+        }
+        return $folded;
     }
 
     /**
