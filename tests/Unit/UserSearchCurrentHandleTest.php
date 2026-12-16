@@ -197,41 +197,12 @@ final class UserSearchCurrentHandleTest extends TestCase
 
     public function testAnAccentedNameIsFoundByItsPlainSpellingAndTheOtherWayRound(): void
     {
-        // A stand-in for WordPress's remove_accents(), which a request always
-        // has: the fold uses it first. The intl path has its own test below.
-        if (!function_exists('remove_accents')) {
-            eval('function remove_accents(string $s): string { return strtr($s, ["é" => "e", "É" => "E", "á" => "a", "ñ" => "n"]); }');
-        }
+        // remove_accents() is the PeepSo stub file's stand-in for WordPress's.
         self::accentedMember();
 
         self::assertCount(1, UserSearchRepository::search('jose', 20, 0), 'jose finds José');
         self::assertCount(1, UserSearchRepository::search('JOSÉ', 20, 0), 'the accent in the query folds too');
         self::assertCount(1, UserSearchRepository::search('@jose', 20, 0));
         self::assertSame([], UserSearchRepository::search('jorge', 20, 0), 'control: a different name is still dropped');
-    }
-
-    public function testTheAccentFoldWorksWithIntlAloneToo(): void
-    {
-        if (!class_exists('\\Normalizer')) {
-            self::markTestSkipped('intl is not loaded in this PHP');
-        }
-        self::assertFalse(function_exists('remove_accents'));
-        self::accentedMember();
-
-        self::assertCount(1, UserSearchRepository::search('jose', 20, 0));
-        self::assertSame([], UserSearchRepository::search('jorge', 20, 0));
-    }
-
-    public function testWithNeitherFoldAvailableTheOldBehaviourHolds(): void
-    {
-        if (function_exists('remove_accents') || class_exists('\\Normalizer')) {
-            self::markTestSkipped('a fold is available here');
-        }
-        self::accentedMember();
-
-        // Documented limit: without WordPress's helper or intl, matching is
-        // case-insensitive but not accent-insensitive, as before.
-        self::assertSame([], UserSearchRepository::search('jose', 20, 0));
-        self::assertCount(1, UserSearchRepository::search('JOSÉ', 20, 0));
     }
 }

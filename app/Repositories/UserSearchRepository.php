@@ -522,23 +522,22 @@ final class UserSearchRepository
      * Case- and accent-insensitive form of a string, for the defence-in-depth
      * filter only (it never reaches a response). Mirrors what the matcher's
      * database collation does for Latin text: "José" and "jose" fold to the
-     * same string. WordPress's own remove_accents() when it exists (always,
-     * in a request: it needs no extension), else intl's decomposition with
-     * the combining marks dropped, else lowercase only (the old behaviour).
+     * same string.
+     *
+     * WordPress's own remove_accents() (wp-includes/formatting.php), which
+     * always exists in a request and needs no PHP extension.
+     *
+     * ⚠ It follows the SITE LOCALE, which the database collation does not:
+     * under de_DE it folds "ö" to "oe" (and "ü" to "ue"), where the
+     * collation treats "ö" as "o". So on a de_DE site a query "jorg" makes
+     * the matcher return "Jörg" (by collation), but the filter compares
+     * "jorg" with "joerg" and drops the row. The filter errs toward
+     * dropping, never toward showing a row it should not, which is the safe
+     * side for a privacy backstop.
      */
     private static function foldForMatch(string $text): string
     {
-        $folded = mb_strtolower($text);
-        if (function_exists('remove_accents')) {
-            return mb_strtolower(remove_accents($folded));
-        }
-        if (class_exists('\\Normalizer')) {
-            $decomposed = \Normalizer::normalize($folded, \Normalizer::FORM_D);
-            if (is_string($decomposed)) {
-                return (string) preg_replace('/\p{Mn}+/u', '', $decomposed);
-            }
-        }
-        return $folded;
+        return mb_strtolower(remove_accents(mb_strtolower($text)));
     }
 
     /**
