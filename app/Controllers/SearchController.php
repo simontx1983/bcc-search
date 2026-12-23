@@ -172,15 +172,21 @@ class SearchController
 
     // Concurrency gate: even with the breaker, we cap the number of
     // in-flight rebuilds globally. Rebuilders that would push us past
-    // this cap serve LKG/503 without starting heavy work. Counter lives
-    // in the object cache with a TTL safety net so a SIGKILL'd worker's
-    // un-decremented slot self-expires.
+    // this cap serve LKG/503 without starting heavy work. Each slot is a
+    // key of its own in the object cache, so the slot of a worker that was
+    // killed frees itself when its lifetime ends.
     const MAX_CONCURRENT_REBUILDS = 20;
-    const ACTIVE_REBUILDS_KEY     = 'bcc_search_active_rebuilds';
-    // TTL > REBUILD_LOCK_TTL so a stuck worker's slot outlives its own
-    // lock (the lock will be released first via TTL expiry; the gauge
-    // will recover on the next natural reset).
-    const ACTIVE_REBUILDS_TTL     = 90;
+    const REBUILD_SLOT_KEY_PREFIX = 'bcc_search_rebuild_slot_';
+    // Longer than REBUILD_LOCK_TTL, so a stuck worker's slot outlives its
+    // own lock.
+    const REBUILD_SLOT_TTL        = 90;
+
+    /**
+     * The slot this request holds, and when it took it.
+     *
+     * @var array{string, int}|null
+     */
+    private static ?array $heldRebuildSlot = null;
 
     /**
      * Gate: return a 503 if PeepSo is not loaded.
@@ -584,7 +590,7 @@ class SearchController
         try {
             // Loud warning (rate-limited to 1/h per node) if we're
             // entering the rebuild path without persistent cache —
-            // all of breaker/gauge/LKG are inoperative in that
+            // all of breaker/slots/LKG are inoperative in that
             // configuration.
             self::warnIfNonPersistentCacheAtRebuild();
 
@@ -1575,7 +1581,7 @@ class SearchController
      * object cache. Without one:
      *   - The circuit breaker is inoperative (per-request memory
      *     can't gauge cross-request state).
-     *   - The concurrent-rebuilds slot counter is inoperative (same).
+     *   - The concurrent-rebuild slots are inoperative (same).
      *   - The cache-version damping window is ineffective.
      *   - LKG is per-request only — losers across requests get no
      *     fallback.
@@ -1595,7 +1601,7 @@ class SearchController
         }
         set_transient('bcc_search_nonpersistent_warned', '1', HOUR_IN_SECONDS);
 
-        $msg = '[bcc-search] PRODUCTION RISK: rebuild path entered without a persistent object cache. Circuit breaker, concurrent-rebuild slot gauge, and LKG fallback are all inoperative. Deploy Redis/Memcached/Object Cache Pro before running at scale.';
+        $msg = '[bcc-search] PRODUCTION RISK: rebuild path entered without a persistent object cache. Circuit breaker, concurrent-rebuild slots, and LKG fallback are all inoperative. Deploy Redis/Memcached/Object Cache Pro before running at scale.';
         if (class_exists('\\BCC\\Core\\Log\\Logger')) {
             \BCC\Core\Log\Logger::warning($msg, [
                 'node' => gethostname() ?: 'unknown',
@@ -1661,65 +1667,69 @@ class SearchController
     }
 
     /**
-     * Reserve a slot in the global concurrent-rebuilds gauge.
+     * Take one of the rebuild slots, resolveMaxConcurrentRebuilds() in all.
+     * False when every slot is taken: the caller serves LKG/503 instead of
+     * starting heavy work.
      *
-     * Atomic increment-then-compare via wp_cache_incr. If the increment
-     * pushes us past MAX_CONCURRENT_REBUILDS, we decrement back out and
-     * return false — the caller should serve LKG/503 instead of starting
-     * heavy work.
+     * wp_cache_add() gives a key to one request only, so there is no number
+     * to keep right. The search starts at a random slot, so requests that
+     * come together rarely ask for the same one. On a cache whose add
+     * doesn't ask the shared store, every request gets a slot and nothing
+     * is limited.
      *
-     * The gauge key is TTL'd at ACTIVE_REBUILDS_TTL so a SIGKILL'd
-     * worker's un-decremented slot self-clears. TTL is intentionally
-     * longer than REBUILD_LOCK_TTL so lock expiry resolves first.
-     *
-     * On non-persistent caches this returns true unconditionally — the
-     * counter is per-request memory there and can't reflect global state.
-     * Same rationale as the circuit breaker.
+     * On non-persistent caches this returns true unconditionally: the slots
+     * are per-request memory there and can't reflect global state. Same
+     * rationale as the circuit breaker.
      */
     private static function reserveRebuildSlot(): bool
     {
+        self::$heldRebuildSlot = null;
         if (!wp_using_ext_object_cache()) {
             return true;
         }
-        wp_cache_add(self::ACTIVE_REBUILDS_KEY, 0, self::CACHE_GROUP, self::ACTIVE_REBUILDS_TTL);
-        $count = wp_cache_incr(self::ACTIVE_REBUILDS_KEY, 1, self::CACHE_GROUP);
-        if (!is_int($count)) {
-            // Backend does not support atomic incr — skip the gauge
-            // rather than race on a non-atomic get-then-set.
+
+        $max   = self::resolveMaxConcurrentRebuilds();
+        $first = random_int(0, $max - 1);
+        $slot  = '';
+        for ($i = 0; $i < $max; $i++) {
+            $slot = self::REBUILD_SLOT_KEY_PREFIX . (($first + $i) % $max);
+            $now  = time();
+            if (wp_cache_add($slot, 1, self::CACHE_GROUP, self::REBUILD_SLOT_TTL)) {
+                self::$heldRebuildSlot = [$slot, $now];
+                return true;
+            }
+        }
+
+        // Refused, and yet not there: the cache can't hold a slot, or one was
+        // freed just now. Neither is a reason to turn the search away.
+        if (wp_cache_get($slot, self::CACHE_GROUP, true) === false) {
             return true;
         }
-        $max = self::resolveMaxConcurrentRebuilds();
-        if ($count > $max) {
-            wp_cache_decr(self::ACTIVE_REBUILDS_KEY, 1, self::CACHE_GROUP);
-            if (class_exists('\\BCC\\Core\\Log\\Logger')
-                && wp_cache_add('bcc_search_slot_exhausted_logged', 1, self::CACHE_GROUP, 30)
-            ) {
-                \BCC\Core\Log\Logger::warning('[bcc-search] rebuild slot exhausted', [
-                    'max'  => $max,
-                    'node' => gethostname() ?: 'unknown',
-                ]);
-            }
-            return false;
+
+        if (class_exists('\\BCC\\Core\\Log\\Logger')
+            && wp_cache_add('bcc_search_slot_exhausted_logged', 1, self::CACHE_GROUP, 30)
+        ) {
+            \BCC\Core\Log\Logger::warning('[bcc-search] rebuild slot exhausted', [
+                'max'  => $max,
+                'node' => gethostname() ?: 'unknown',
+            ]);
         }
-        return true;
+        return false;
     }
 
     /**
-     * Release a previously-reserved slot.
-     *
-     * Decrement with underflow clamp. A negative value after decrement
-     * means the counter TTL expired while the slot was held (e.g., a
-     * rebuild took longer than ACTIVE_REBUILDS_TTL); snap back to 0 so
-     * the gauge is self-healing.
+     * Free the slot this request took. A slot held for its whole lifetime
+     * has freed itself, and may be another request's by now.
      */
     private static function releaseRebuildSlot(): void
     {
-        if (!wp_using_ext_object_cache()) {
+        if (self::$heldRebuildSlot === null) {
             return;
         }
-        $count = wp_cache_decr(self::ACTIVE_REBUILDS_KEY, 1, self::CACHE_GROUP);
-        if (is_int($count) && $count < 0) {
-            wp_cache_set(self::ACTIVE_REBUILDS_KEY, 0, self::CACHE_GROUP, self::ACTIVE_REBUILDS_TTL);
+        [$slot, $since]        = self::$heldRebuildSlot;
+        self::$heldRebuildSlot = null;
+        if (time() - $since < self::REBUILD_SLOT_TTL - 1) {
+            wp_cache_delete($slot, self::CACHE_GROUP);
         }
     }
 
