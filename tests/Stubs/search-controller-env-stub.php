@@ -289,7 +289,7 @@ namespace BCC\Search\Repositories {
             /**
              * Mirrors the production ORDER BY FIELD(...) contract: rows come
              * back in the order of $ids, holes (unknown IDs) skipped, batch
-             * hard-capped at 50.
+             * hard-capped at 100.
              *
              * @param int[] $ids
              * @return list<\BCC\Search\DTO\PageHydratedDTO>
@@ -301,7 +301,7 @@ namespace BCC\Search\Repositories {
                     throw new \RuntimeException('stub: hydratePages failure');
                 }
                 $out = [];
-                foreach (array_slice($ids, 0, 50) as $id) {
+                foreach (array_slice($ids, 0, 100) as $id) {
                     if (isset(self::$pagesById[$id])) {
                         $out[] = self::$pagesById[$id];
                     }

@@ -11,6 +11,7 @@ use BCC\Core\ServiceLocator;
 use BCC\Search\Repositories\SearchRepository;
 use BCC\Search\Repositories\SearchTermsRepository;
 use BCC\Search\Support\CacheGeneration;
+use BCC\Search\Support\NameGroups;
 use BCC\Search\Support\QueryQualityGate;
 
 class SearchController
@@ -96,6 +97,22 @@ class SearchController
     // trust-engine enrichment. Enriching all 100 candidates just to pick
     // 12 winners wasted ~4× the enrichment work per search.
     const PRERANK_TOP_K      = 24;
+
+    /** `group=name`: one result per name instead of one per page. */
+    private const GROUP_BY_NAME = 'name';
+
+    /**
+     * Grouped search only. The candidate read sends ids and titles, and the
+     * ORDER BY already visits every match, so a longer list costs little.
+     * PRERANK_TOP_K and LIMIT then count names.
+     */
+    private const GROUPED_CANDIDATE_CAP = 500;
+
+    /** Most pages one grouped answer ranks and sends: one score read, one hydrate. */
+    private const GROUPED_MAX_PAGES = 100;
+
+    /** Pages kept for the name that is exactly the search term. */
+    private const GROUPED_EXACT_SHARE = 50;
 
     // Query-quality gate: TTL for the short-circuit cache on rejected
     // junk queries (aaaa, 1111, ----, pure-stopword-only). Kept short so
@@ -362,6 +379,12 @@ class SearchController
                     'sanitize_callback' => 'sanitize_key',
                     'default'           => '',
                 ],
+                // `name` = one result per name. Anything else is a 400.
+                'group' => [
+                    'type'              => 'string',
+                    'sanitize_callback' => 'sanitize_key',
+                    'default'           => '',
+                ],
             ],
         ]);
     }
@@ -416,6 +439,15 @@ class SearchController
             ], 400);
         }
         $pageType = $kind !== '' ? self::KIND_TO_PAGE_TYPE[$kind] : '';
+
+        $grouped = self::wantsGroups($request);
+        if ($grouped === null) {
+            return new \WP_REST_Response([
+                'code'    => 'bcc_invalid_request',
+                'message' => 'group must be name.',
+                'data'    => ['status' => 400],
+            ], 400);
+        }
 
         // PeepSo must be loaded: every result's avatar_url/page_url is
         // built from PeepSo page-root config. Without PeepSo we'd emit
@@ -505,7 +537,7 @@ class SearchController
         // The fingerprint carries a logged-in vs logged-out bucket (see
         // searchKeyFingerprint) so a member's primed cache is never served
         // to a visitor.
-        $key_fingerprint   = self::searchKeyFingerprint($q, $type, $kind);
+        $key_fingerprint   = self::searchKeyFingerprint($q, $type, $kind, $grouped);
         $cache_key         = self::searchCacheKey($key_fingerprint, $cache_version);
         // LKG: identical fingerprint, content version omitted so it
         // survives version bumps (cold-miss losers / enrichment failures
@@ -611,7 +643,7 @@ class SearchController
             $slot_reserved = true;
             self::recordRebuildAndMaybeTrip();
 
-            $cap = $this->getCandidateCap($q);
+            $cap = $grouped ? self::GROUPED_CANDIDATE_CAP : $this->getCandidateCap($q);
 
             // ── Phase 1: Lightweight candidate query (via repository) ───────
             // RuntimeException here = repository detected $wpdb->last_error.
@@ -655,7 +687,24 @@ class SearchController
                 $text_scores[$row->id] = $this->computeTextScore($row->title, $q);
             }
             arsort($text_scores);
-            $prerank_ids = array_slice(array_keys($text_scores), 0, self::PRERANK_TOP_K);
+            $name_by_id  = [];
+            $ids_by_name = [];
+            if ($grouped) {
+                foreach (array_keys($text_scores) as $id) {
+                    $key = self::groupKey($id, $titles_by_id[$id]);
+                    $name_by_id[$id]     = $key;
+                    $ids_by_name[$key][] = $id;
+                }
+                $prerank_ids = NameGroups::pick(
+                    $ids_by_name,
+                    self::normaliseNameKey($q),
+                    self::PRERANK_TOP_K,
+                    self::GROUPED_MAX_PAGES,
+                    self::GROUPED_EXACT_SHARE
+                );
+            } else {
+                $prerank_ids = array_slice(array_keys($text_scores), 0, self::PRERANK_TOP_K);
+            }
 
             // Use enriched scores (same composite ranking as /discover) so
             // search and discovery produce consistent trust-based ordering.
@@ -707,7 +756,7 @@ class SearchController
             // impostor could outrank the real verified page for its own name.
             // Demote-only — no candidate is removed and cross-name ordering is
             // disturbed only minimally (an epsilon clamp). Bounded O(n) over the
-            // ≤ PRERANK_TOP_K candidates; uses the already-enriched score map so
+            // pre-ranked candidates; uses the already-enriched score map so
             // there are no new DB calls.
             $verified_min_by_name = [];   // normalised name => min verified rank
             $unverified_by_name   = [];   // normalised name => list<int> ids
@@ -738,7 +787,10 @@ class SearchController
                 return ($rank_scores[$b] <=> $rank_scores[$a]) ?: ($a <=> $b);
             });
 
-            $winner_ids = array_slice($prerank_ids, 0, self::LIMIT);
+            // Grouped: the demotion above already put a name's claim-verified
+            // pages first, so a look-alike can't lift the name either.
+            $name_rows  = $grouped ? NameGroups::rows($prerank_ids, $name_by_id, self::LIMIT) : [];
+            $winner_ids = $grouped ? array_merge(...array_values($name_rows)) : array_slice($prerank_ids, 0, self::LIMIT);
 
             // Resolve filtered category name.
             $filtered_cat_name = null;
@@ -766,6 +818,15 @@ class SearchController
                     ]);
                 }
                 return $this->staleOrBreakerTrippedResponse($cached, $lkg_key);
+            }
+
+            if ($grouped) {
+                $results = self::groupResults(
+                    $results,
+                    $name_rows,
+                    array_map('count', $ids_by_name),
+                    count($candidate_rows) >= $cap
+                );
             }
 
             $response = [
@@ -1116,6 +1177,70 @@ class SearchController
         $key = (string) preg_replace('/\s+/u', ' ', $key);
 
         return mb_strtolower(trim($key));
+    }
+
+    /** Whether `group=name` was asked for; null for any other value. */
+    private static function wantsGroups(\WP_REST_Request $request): ?bool
+    {
+        $group = $request->get_param('group');
+        if ($group === null || $group === '') {
+            return false;
+        }
+
+        return $group === self::GROUP_BY_NAME ? true : null;
+    }
+
+    /**
+     * The name a page is grouped under. A page whose title normalises to
+     * nothing stands alone (a normalised name never starts with a NUL).
+     */
+    private static function groupKey(int $pageId, string $title): string
+    {
+        $key = self::normaliseNameKey($title);
+
+        return $key !== '' ? $key : "\0" . $pageId;
+    }
+
+    /**
+     * Turn page rows into one entry per name. A name with one page keeps its
+     * row as it is. A name with more becomes `page_name` (its first page's
+     * spelling), `page_count`, `page_count_is_minimum` and `pages` (at least
+     * two), and carries no score, tier, check
+     * mark or chain of its own: sharing a name says nothing about who owns
+     * a page.
+     *
+     * @param list<array{page_id: int, page_name: string, handle: string, page_url: string, avatar_url: string, trust_score: int|null, tier: string|null, endorsements: int, verified: bool, is_claim_verified: bool, followers: int, category: string|null, category_slug: string|null, chain_name: string|null}> $results
+     * @param array<array-key, non-empty-list<int>> $nameRows name key => the page ids asked for
+     * @param array<array-key, int> $totals name key => pages found
+     * @param bool $moreExist the candidate list was full, so a count is a minimum
+     * @return list<array<string, mixed>>
+     */
+    private static function groupResults(array $results, array $nameRows, array $totals, bool $moreExist): array
+    {
+        $byId = array_column($results, null, 'page_id');
+
+        $out = [];
+        foreach ($nameRows as $key => $ids) {
+            $pages = array_values(array_intersect_key($byId, array_flip($ids)));
+            if ($pages === []) {
+                continue;
+            }
+            // A page that is no longer listed when its details are read
+            // doesn't count either.
+            $count = $totals[$key] - (count($ids) - count($pages));
+            if (count($pages) === 1) {
+                $out[] = $pages[0];
+                continue;
+            }
+            $out[] = [
+                'page_name'             => $pages[0]['page_name'],
+                'page_count'            => $count,
+                'page_count_is_minimum' => $moreExist,
+                'pages'                 => $pages,
+            ];
+        }
+
+        return $out;
     }
 
     /**
@@ -1803,20 +1928,23 @@ class SearchController
 
     /**
      * The fingerprint a search answer is cached under: query, category,
-     * login bucket and (only when set) kind (F-589). The kind is appended
-     * only when set, so the unfiltered keys (and their LKG) are the ones
+     * login bucket and (only when set) kind (F-589) and grouping. Those two
+     * are appended only when set, so the unfiltered keys (and their LKG) are the ones
      * already in the cache.
      *
      * The login bucket separates members from visitors: PeepSo can gate
      * certain pages by login state, so a member's primed entry must never
      * be served to a visitor.
      */
-    private static function searchKeyFingerprint(string $q, string $type, string $kind): string
+    private static function searchKeyFingerprint(string $q, string $type, string $kind, bool $grouped): string
     {
         $bucket      = is_user_logged_in() ? 'in' : 'out';
         $fingerprint = mb_strtolower($q) . '|' . mb_strtolower($type) . '|' . $bucket;
         if ($kind !== '') {
             $fingerprint .= '|kind:' . $kind;
+        }
+        if ($grouped) {
+            $fingerprint .= '|group:name';
         }
         return $fingerprint;
     }
@@ -1833,7 +1961,7 @@ class SearchController
      * lock, no repository, and nothing written.
      *
      * Returns null, never an answer, for everything the normal flow answers
-     * itself: an invalid kind (400), a query outside 2..100 characters or
+     * itself: an invalid kind or group (400), a query outside 2..100 characters or
      * one the quality gate refuses (those never reach the search cache), a
      * missing or stale entry. The key is the one the normal flow builds
      * (same helpers, same content version), so a content change that bumps
@@ -1848,6 +1976,10 @@ class SearchController
         if ($kind !== '' && !isset(self::KIND_TO_PAGE_TYPE[$kind])) {
             return null;
         }
+        $grouped = self::wantsGroups($request);
+        if ($grouped === null) {
+            return null;
+        }
 
         if ($request->get_param('trending') === '1') {
             $cached = wp_cache_get(self::trendingCacheKey(self::getCacheVersion()), self::CACHE_GROUP);
@@ -1859,7 +1991,7 @@ class SearchController
             }
             $type   = trim((string) $request->get_param('type'));
             $key    = self::searchCacheKey(
-                self::searchKeyFingerprint($q, $type, $kind),
+                self::searchKeyFingerprint($q, $type, $kind, $grouped),
                 self::getCacheVersion()
             );
             $cached = wp_cache_get($key, self::CACHE_GROUP);
