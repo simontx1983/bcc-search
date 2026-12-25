@@ -939,7 +939,7 @@ class SearchController
      *
      * @param int[] $winnerIds
      * @param array<int, array{total_score: float, reputation_tier: string, ranking_score: float, endorsement_count: int, is_verified: bool, is_claim_verified?: bool, follower_count: int}> $scoresById
-     * @return list<array{page_id: int, page_name: string, handle: string, page_url: string, avatar_url: string, trust_score: int|null, tier: string|null, endorsements: int, verified: bool, is_claim_verified: bool, followers: int, category: string|null, category_slug: string|null}>
+     * @return list<array{page_id: int, page_name: string, handle: string, page_url: string, avatar_url: string, trust_score: int|null, tier: string|null, endorsements: int, verified: bool, is_claim_verified: bool, followers: int, category: string|null, category_slug: string|null, chain_name: string|null}>
      */
     private function hydrateAndFormat(
         array $winnerIds,
@@ -947,8 +947,9 @@ class SearchController
         ?string $filteredCatName = null,
         ?string $filteredCatSlug = null
     ): array {
-        $rows = SearchRepository::hydratePages($winnerIds);
-        $ps   = self::peepso_assets();
+        $rows   = SearchRepository::hydratePages($winnerIds);
+        $chains = self::chainNames($rows);
+        $ps     = self::peepso_assets();
 
         $results = [];
         foreach ($rows as $row) {
@@ -1000,10 +1001,46 @@ class SearchController
                 'followers'     => is_array($score) ? (int) $score['follower_count'] : 0,
                 'category'      => $filteredCatName ?? $row->categoryName ?? null,
                 'category_slug' => $filteredCatSlug ?? $row->categorySlug ?? null,
+                // Validator pages only, and null when it isn't known now.
+                'chain_name'    => $chains[$pid] ?? null,
             ];
         }
 
         return $results;
+    }
+
+    /**
+     * The chain of every validator page among the results, asked for once.
+     *
+     * An extra: without bcc-trust, with a bcc-core that has no such contract,
+     * or when the read throws, the results are the same and carry no chain.
+     *
+     * @param list<\BCC\Search\DTO\PageHydratedDTO> $rows
+     * @return array<int, string> page id => chain name
+     */
+    private static function chainNames(array $rows): array
+    {
+        $validatorIds = [];
+        foreach ($rows as $row) {
+            if ($row->pageType === self::KIND_TO_PAGE_TYPE['validator']) {
+                $validatorIds[] = $row->id;
+            }
+        }
+        if ($validatorIds === [] || !interface_exists(\BCC\Core\Contracts\ValidatorChainReadInterface::class)) {
+            return [];
+        }
+
+        try {
+            return ServiceLocator::resolveValidatorChainRead()->chainNamesForPages($validatorIds);
+        } catch (\Throwable $e) {
+            // One line a minute, as in enrichScoresIfAvailable().
+            if (class_exists('\\BCC\\Core\\Log\\Logger')
+                && wp_cache_add('bcc_search_chain_fail_logged', 1, self::CACHE_GROUP, 60)
+            ) {
+                \BCC\Core\Log\Logger::error('[bcc-search] chain names unavailable', ['error' => $e->getMessage()]);
+            }
+            return [];
+        }
     }
 
     /**
