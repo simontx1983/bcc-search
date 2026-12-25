@@ -483,7 +483,7 @@ final class SearchControllerHandleSearchTest extends TestCase
             [
                 'page_id', 'page_name', 'handle', 'page_url', 'avatar_url',
                 'trust_score', 'tier', 'endorsements', 'verified',
-                'is_claim_verified', 'followers', 'category', 'category_slug',
+                'is_claim_verified', 'followers', 'category', 'category_slug', 'chain_name',
             ],
             array_keys($row)
         );

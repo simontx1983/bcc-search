@@ -44,6 +44,9 @@ final class SearchRepository
      */
     public const UNTYPED_PAGE_TYPE = 'builder';
 
+    /** Most pages one hydratePages() call reads: a grouped search asks for up to this many. */
+    private const HYDRATE_MAX_IDS = 100;
+
     // ── PeepSo table discovery (cached per-process) ─────────────────────
 
     /**
@@ -554,7 +557,7 @@ final class SearchRepository
         $posts_table = $wpdb->posts;
         $cat_info    = self::peepsoCategoryTable();
 
-        $ids = array_slice($ids, 0, 50); // Hard safety cap on hydration batch size.
+        $ids = array_slice($ids, 0, self::HYDRATE_MAX_IDS); // Hard safety cap on hydration batch size.
         $id_placeholders    = implode(',', array_fill(0, count($ids), '%d'));
         $field_placeholders = implode(',', array_fill(0, count($ids), '%d'));
 
@@ -563,9 +566,7 @@ final class SearchRepository
         // shape used two correlated `ORDER BY ... LIMIT 1` subqueries in the
         // SELECT list — MySQL evaluates them independently (the optimizer
         // can't combine identically-scoped scalar subqueries), producing
-        // 2N index lookups for N pages. For the hydrate batch size (max 50)
-        // that's 100 lookups per request; at 500 req/s that is 50K/s of
-        // avoidable work. One flat IN(...) query over page_categories
+        // 2N index lookups for N pages, all avoidable work. One flat IN(...) query over page_categories
         // replaces both subqueries with a single, ORDER-BY + LIMIT-bounded
         // batch.
         // SECRET pages are dropped here too (the shared bcc-core rule): this
