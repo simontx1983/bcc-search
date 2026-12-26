@@ -129,8 +129,15 @@ class SearchController
     // rebuilds in-window, the breaker trips for BREAKER_TRIP_TTL and
     // every new would-be rebuilder serves LKG (200) or 503 instead of
     // starting another expensive pipeline. Cache hits remain unaffected.
+    //
+    // What the threshold means in people: the search box asks while somebody
+    // types, and every text that isn't cached is one rebuild. In a load test
+    // (not the production host), 50 people who typed without a break started
+    // up to 186 rebuilds in one window, with 7 at most running at once. So
+    // 400 is roughly 100 people typing at the same moment. How many may RUN
+    // at once is MAX_CONCURRENT_REBUILDS' job, not this one's.
     const BREAKER_WINDOW_SEC        = 10;
-    const BREAKER_REBUILD_THRESHOLD = 50;
+    const BREAKER_REBUILD_THRESHOLD = 400;
     const BREAKER_TRIP_TTL          = 30;
     const BREAKER_TRIPPED_KEY       = 'bcc_search_breaker_tripped';
 
@@ -152,7 +159,7 @@ class SearchController
     /**
      * Resolve the breaker-trip threshold via filter.
      *
-     *     add_filter('bcc_search_breaker_rebuild_threshold', fn() => 100);
+     *     add_filter('bcc_search_breaker_rebuild_threshold', fn() => 800);
      */
     private static function resolveBreakerRebuildThreshold(): int
     {
