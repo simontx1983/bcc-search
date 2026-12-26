@@ -59,6 +59,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           php -v
+          echo "files read: $(git ls-files '*.php' | wc -l)"
           git ls-files '*.php' | tr '\n' '\0' | xargs -0 -n1 -P4 php -d error_reporting=-1 -d display_errors=1 -d log_errors=0 -l 2>&1 | grep -vE '^(No syntax errors detected|\s*$)' | sort | uniq > /tmp/lint.txt || true
           wc -l /tmp/lint.txt
           head -400 /tmp/lint.txt
