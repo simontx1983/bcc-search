@@ -48,15 +48,26 @@ jobs:
       # none, so `composer install` resolves the same set on either version.
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
-          php-version: '8.3'
+          php-version: '8.5'
           extensions: mbstring
           tools: composer:v2
           coverage: none
+
+      # Trial only: every notice PHP 8.5 gives while it reads a file, shipped
+      # packages included. Never fails; the list is what is wanted.
+      - name: Trial - what PHP 8.5 says about our files and the shipped packages
+        if: ${{ !cancelled() }}
+        run: |
+          php -v
+          git ls-files '*.php' | tr '\n' '\0' | xargs -0 -n1 -P4 php -d error_reporting=-1 -d display_errors=1 -d log_errors=0 -l 2>&1 | grep -vE '^(No syntax errors detected|\s*$)' | sort | uniq > /tmp/lint.txt || true
+          wc -l /tmp/lint.txt
+          head -400 /tmp/lint.txt
 
       - name: Install dependencies
         run: composer install --no-interaction --no-progress --prefer-dist
 
       - name: PHP syntax check
+        if: ${{ !cancelled() }}
         run: |
           set -e
           find app -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null
@@ -65,12 +76,14 @@ jobs:
           echo "All PHP files parse cleanly."
 
       - name: PHPStan (level 8)
+        if: ${{ !cancelled() }}
         # Explicit limit: the analysed tree includes ../bcc-core/src for type
         # resolution, and PHP's default memory_limit can be too small for it.
         run: vendor/bin/phpstan analyse --no-progress --memory-limit=4G
 
       - name: Unit tests
-        run: composer test
+        if: ${{ !cancelled() }}
+        run: composer test -- --display-deprecations --display-warnings --display-notices
 
   # The deploy workflow's production health probe targets the WORDPRESS host,
   # which is moving off the apex to cms.bluecollarcrypto.io. bcc-core and
