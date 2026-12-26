@@ -932,7 +932,7 @@ class SearchController
      * frontend can consume both endpoints with the same component logic.
      *
      * @param int[] $winnerIds
-     * @param array<int, array{total_score: float, reputation_tier: string, ranking_score: float, endorsement_count: int, is_verified: bool, is_claim_verified?: bool, follower_count: int}> $scoresById
+     * @param array<int, array{total_score: float, reputation_tier: string, ranking_score: float, endorsement_count: int, is_verified: bool, is_claim_verified?: bool, claim_mark_shown?: bool, follower_count: int}> $scoresById
      * @return list<array{page_id: int, page_name: string, handle: string, page_url: string, avatar_url: string, trust_score: int|null, tier: string|null, endorsements: int, verified: bool, is_claim_verified: bool, followers: int, category: string|null, category_slug: string|null}>
      */
     private function hydrateAndFormat(
@@ -980,6 +980,12 @@ class SearchController
                     : home_url('/pages/' . $row->slug . '/');
             }
 
+            // The trust engine says whether the claim's mark may be shown;
+            // ranking above goes by the claim itself. A trust engine without
+            // that answer: the claim decides.
+            $markShown = is_array($score)
+                && ($score['claim_mark_shown'] ?? $score['is_claim_verified'] ?? false);
+
             $results[] = [
                 'page_id'       => $pid,
                 'page_name'     => $row->title,
@@ -990,7 +996,7 @@ class SearchController
                 'tier'          => $tier,
                 'endorsements'  => is_array($score) ? (int) $score['endorsement_count'] : 0,
                 'verified'      => is_array($score) ? (bool) $score['is_verified'] : false,
-                'is_claim_verified' => is_array($score) ? (bool) ($score['is_claim_verified'] ?? false) : false,
+                'is_claim_verified' => $markShown,
                 'followers'     => is_array($score) ? (int) $score['follower_count'] : 0,
                 'category'      => $filteredCatName ?? $row->categoryName ?? null,
                 'category_slug' => $filteredCatSlug ?? $row->categorySlug ?? null,
@@ -1089,7 +1095,7 @@ class SearchController
      *
      * @param int[] $pageIds
      * @param-out bool $failed
-     * @return array<int, array{total_score: float, reputation_tier: string, ranking_score: float, endorsement_count: int, is_verified: bool, is_claim_verified?: bool, follower_count: int}>
+     * @return array<int, array{total_score: float, reputation_tier: string, ranking_score: float, endorsement_count: int, is_verified: bool, is_claim_verified?: bool, claim_mark_shown?: bool, follower_count: int}>
      */
     private static function enrichScoresIfAvailable(array $pageIds, ?bool &$failed = null): array
     {
