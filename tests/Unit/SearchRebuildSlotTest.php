@@ -18,8 +18,8 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
 
 /**
- * The limit on searches that rebuild at the same time, on an object cache
- * that counts the way LiteSpeed Cache does.
+ * The limit on searches that rebuild at the same time, and the breaker that
+ * counts starts, on an object cache that counts the way LiteSpeed Cache does.
  */
 #[CoversClass(SearchController::class)]
 #[RunTestsInSeparateProcesses]
@@ -191,6 +191,38 @@ final class SearchRebuildSlotTest extends TestCase
 
         TestCacheStore::$loggedIn = true; // an answer of its own, not cached yet
         self::assertSame(503, $this->trending()->get_status());
+    }
+
+    /** Many people typing at once: none is refused up to the breaker's threshold, and then it does trip. */
+    public function testTheBreakerLeavesRoomForManyPeopleTyping(): void
+    {
+        $refused = [];
+        for ($i = 0; $i <= SearchController::BREAKER_REBUILD_THRESHOLD; $i++) {
+            if ($this->search('name' . $i)->get_status() !== 200) {
+                $refused[] = $i;
+            }
+        }
+
+        self::assertGreaterThanOrEqual(400, SearchController::BREAKER_REBUILD_THRESHOLD);
+        self::assertSame([], $refused);
+        self::assertSame(503, $this->search('one more')->get_status(), 'a real flood still trips it');
+        Cache::$now += SearchController::BREAKER_TRIP_TTL;
+        self::assertSame(200, $this->search('later')->get_status());
+    }
+
+    /** How many rebuilds run at once stays limited while the breaker is nowhere near tripping. */
+    public function testTheLimitAtOnceHoldsWithoutTheBreaker(): void
+    {
+        self::assertSame(20, self::LIMIT);
+        $running = $this->startMany(self::LIMIT);
+
+        self::assertCount(self::LIMIT, $running);
+        self::assertSame(503, $this->search('atom')->get_status());
+        Cache::newRequest();
+        self::assertFalse(wp_cache_get(SearchController::BREAKER_TRIPPED_KEY, 'bcc_search'), 'the breaker did not trip');
+
+        $this->finish($running[0]);
+        self::assertSame(200, $this->search('atom')->get_status());
     }
 
     /** @return array<string, array{bool}> */
