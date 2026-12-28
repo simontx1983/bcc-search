@@ -18,6 +18,8 @@ use PHPUnit\Framework\TestCase;
  * - S-050a: a cache hit is answered before the rate limiter is asked (the
  *   contract says cached read paths never answer 429); a miss, and a query
  *   refused by the quality gate, still spend the budget.
+ * - A member is searched for by any name of two letters or more; the
+ *   community search keeps the rules for texts.
  * - S-047: the member-search cache entry does not depend on `limit`, so one
  *   expensive pass serves every `limit`, each request taking its own prefix.
  * - S-048: a member search that could not run (PeepSo or the matcher not
@@ -97,6 +99,19 @@ final class UserGroupSearchCacheFirstTest extends TestCase
         UserSearchGenStore::$throttleAllow = false;
 
         self::assertSame(429, $this->searchUsers('x')->get_status());
+    }
+
+    public function testAMemberIsSearchedForByAnyNameACommunityStaysWithItsRules(): void
+    {
+        foreach (['Will', 'JJ', 'de la', '丽丽'] as $name) {
+            self::assertCount(1, self::body($this->searchUsers($name))['results'], $name);
+            self::assertSame([], self::body($this->searchGroups($name))['results'], $name);
+        }
+        self::assertSame(['Will', 'JJ', 'de la', '丽丽'], array_column(UserSearchGenStore::$serviceCalls, 0));
+        self::assertSame([], UserSearchGenStore::$groupCalls);
+
+        self::assertSame([], self::body($this->searchUsers('--'))['results']);
+        self::assertCount(4, UserSearchGenStore::$serviceCalls, 'signs only: no work');
     }
 
     public function testADifferentViewerDoesNotGetAnotherViewersHitFreeOfTheBudget(): void
