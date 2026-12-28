@@ -72,6 +72,49 @@ final class QueryQualityGateTest extends TestCase
         );
     }
 
+    /**
+     * @return iterable<string,array{string}>
+     */
+    public static function nameOnlyProvider(): iterable
+    {
+        yield 'a common word that is a first name' => ['Will'];
+        yield 'two common words'                   => ['de la'];
+        yield 'one letter twice'                   => ['JJ'];
+        yield 'one digit repeated'                 => ['1111'];
+        yield 'one sign twice'                     => ['丽丽'];
+    }
+
+    #[DataProvider('nameOnlyProvider')]
+    public function testANameMayBeAnyWord(string $query): void
+    {
+        self::assertTrue(QueryQualityGate::isSearchableName($query));
+        self::assertFalse(QueryQualityGate::isSearchable($query), 'the searches through texts keep their rules');
+    }
+
+    #[DataProvider('acceptedProvider')]
+    public function testWhatTextsAcceptIsAlsoAName(string $query): void
+    {
+        self::assertTrue(QueryQualityGate::isSearchableName($query));
+    }
+
+    /**
+     * @return iterable<string,array{string}>
+     */
+    public static function noNameProvider(): iterable
+    {
+        yield 'empty'             => [''];
+        yield 'one letter'        => ['a'];
+        yield 'one after trim'    => ['  a  '];
+        yield 'over 100 letters'  => [str_repeat('ab', 50) . 'c'];
+        yield 'signs only'        => ['-- @'];
+    }
+
+    #[DataProvider('noNameProvider')]
+    public function testWhatCannotBePartOfANameIsRefused(string $query): void
+    {
+        self::assertFalse(QueryQualityGate::isSearchableName($query));
+    }
+
     public function testBoundaryLengthsAreInclusiveTwoToHundred(): void
     {
         // len == 2 accepted (lower inclusive bound), len == 1 rejected.

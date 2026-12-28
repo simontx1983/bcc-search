@@ -26,8 +26,8 @@ use BCC\Search\Support\QueryQualityGate;
  *     response is much simpler, so protection is just a short TTL +
  *     rate limit.
  *
- * Reuses QueryQualityGate so junk-query rejection rules stay
- * consistent across verticals.
+ * Uses QueryQualityGate's rules for names, not its rules for texts: a
+ * member can be called "Will" or "JJ".
  */
 final class UserSearchController
 {
@@ -369,10 +369,10 @@ final class UserSearchController
         }
         $limit = max(1, min(self::MAX_LIMIT, $limit));
 
-        // Query-quality gate — shared with project search. Junk, pure-
-        // stopword, and low-entropy queries short-circuit to an empty
+        // Query-quality gate: only what can't be part of a name (too short,
+        // or without any letter or digit) short-circuits to an empty
         // response. No DB work, no cache write.
-        if (!QueryQualityGate::isSearchable($q)) {
+        if (!QueryQualityGate::isSearchableName($q)) {
             // Refused for its query: not a cache hit, so it still spends the
             // caller's budget, as it always has.
             if ($limited = $this->rateLimitedResponse()) {
