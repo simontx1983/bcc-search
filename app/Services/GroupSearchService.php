@@ -218,16 +218,20 @@ final class GroupSearchService
      * (v1.46 users, v1.47 projects). Do not reintroduce an absolute
      * branch here.
      *
+     * The slug goes in as stored. WordPress stores it URL-safe, an emoji
+     * or a non-Latin letter percent-encoded; encoding it again would name
+     * another address.
+     *
      * Empty slug (shouldn't occur on published posts) → the
      * /communities list route rather than a broken detail link.
      */
     private function resolveGroupUrl(GroupDTO $g): string
     {
-        $slug = ltrim($g->slug, '/');
+        $slug = ltrim(trim($g->slug), '/');
         if ($slug === '') {
             return '/communities';
         }
-        return '/communities/' . rawurlencode($slug);
+        return '/communities/' . $slug;
     }
 
     /**
