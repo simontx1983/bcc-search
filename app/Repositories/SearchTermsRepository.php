@@ -15,7 +15,9 @@ if (!defined('ABSPATH')) {
  * is never linked to who searched it. This is what makes "top searches"
  * and "zero-result terms" reports readable without turning the query log
  * into PII (the codebase keeps query text out of logs for exactly that
- * reason; this store is the aggregate exception, not a log).
+ * reason; this store is the aggregate exception, not a log). A text with an
+ * address, a wallet name, an email address or a phone number in it is never
+ * stored: {@see self::NEVER_RECORDED}.
  *
  * The term is already `mb_strtolower(trim(...))`-normalized by the caller
  * (the same normalization the cache fingerprints use); junk / low-entropy
@@ -55,6 +57,35 @@ final class SearchTermsRepository
      * at the one caller.
      */
     private const UNRECORDED_VERTICALS = ['users'];
+
+    /**
+     * Texts that are never recorded, whoever searched: a wallet or validator
+     * address, a wallet name, an email address, a full phone number. Each
+     * points at one person or one wallet. A text is refused when it CONTAINS
+     * one. {@see self::namesAPersonOrWallet()} is the only reader.
+     *
+     * When unsure, a text is refused: one missing term costs a statistic.
+     *
+     * @var list<string>
+     */
+    private const NEVER_RECORDED = [
+        // An address: 32 letters and digits in one piece, or 25 with a digit
+        // among them (the short formats). No chain list to keep up to date.
+        '/[a-z0-9]{32}/i',
+        '/(?=[a-z]*[0-9])[a-z0-9]{25}/i',
+        // The start of a hex address, and an address shortened in the middle:
+        // a shortened address points at the wallet as well as a whole one.
+        '/(?<![a-z0-9])0x[0-9a-f]{4}/i',
+        '/(?=[a-z.\x{2026}]*[0-9])[a-z0-9]{3,}(?:\x{2026}|\.{2,3})[a-z0-9]{3,}/iu',
+        // A wallet name.
+        '/[^\s.]\.(?:eth|sol|near)(?![\p{L}\p{N}])/iu',
+        // An email address.
+        '/[^\s@]+@[^\s@]+\.[^\s@]{2,}/u',
+        // A phone number: 8 to 15 digits after a plus sign, or 10 to 15
+        // without one. A date or two years in a row have 8.
+        '/\+(?:[\p{Z}().\/\p{Pd}]*\p{Nd}){8,15}(?!\p{Nd})/u',
+        '/(?<![\p{L}\p{N}])\p{Nd}(?:[\p{Z}().\/\p{Pd}]*\p{Nd}){9,14}(?![\p{L}\p{N}])/u',
+    ];
 
     /** Prune batch size + per-tick iteration cap (mirrors bcc_core_rl_cleanup). */
     private const PRUNE_BATCH      = 1000;
@@ -156,8 +187,9 @@ final class SearchTermsRepository
      * `hits` and refreshes the last-seen `result_count`.
      *
      * Callers pass the ALREADY-normalized term (`mb_strtolower(trim($q))`).
-     * Empty terms (e.g. trending, which has no query) are ignored. Never
-     * throws — analytics must not be able to break a search.
+     * Empty terms (e.g. trending, which has no query) are ignored, and so is
+     * everything NEVER_RECORDED names. Never throws — analytics must not be
+     * able to break a search.
      */
     public static function record(string $vertical, string $normTerm, int $resultCount): void
     {
@@ -169,6 +201,10 @@ final class SearchTermsRepository
         try {
             $normTerm = trim($normTerm);
             if ($normTerm === '' || $vertical === '') {
+                return;
+            }
+            // Before the cut to TERM_MAXLEN, which could take a text apart.
+            if (self::namesAPersonOrWallet($normTerm)) {
                 return;
             }
             if (!get_option(self::INSTALLED_OPTION)) {
@@ -201,6 +237,20 @@ final class SearchTermsRepository
                 ]);
             }
         }
+    }
+
+    /** Does the text contain anything NEVER_RECORDED names? */
+    private static function namesAPersonOrWallet(string $term): bool
+    {
+        foreach (self::NEVER_RECORDED as $pattern) {
+            // 0 = read and not found. false = the text could not be read
+            // (broken UTF-8), and what cannot be read is not kept.
+            if (preg_match($pattern, $term) !== 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

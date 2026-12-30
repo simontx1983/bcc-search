@@ -6,6 +6,7 @@ namespace BCC\Search\Tests\Unit;
 
 use BCC\Search\Repositories\SearchTermsRepository;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\TestCase;
@@ -60,7 +61,7 @@ final class SearchTermsRepositorySqlTest extends TestCase
 
     public function testRecordTruncatesAnOverlongTermToTheColumnWidth(): void
     {
-        $long = str_repeat('a', SearchTermsRepository::TERM_MAXLEN + 50);
+        $long = str_repeat('cosmos ', 30);
         SearchTermsRepository::record('projects', $long, 0);
 
         $p = $this->lastPrepared();
@@ -74,6 +75,98 @@ final class SearchTermsRepositorySqlTest extends TestCase
         // F-53: a people-search term is the name of the person searched for.
         SearchTermsRepository::record('users', 'alice smith', 4);
         self::assertSame([], $this->wpdb->prepared, 'users vertical must not write');
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function neverRecorded(): iterable
+    {
+        yield 'Solana address'             => ['7v91N7iZ9mNicL8WfG6cgSCKyRXydQjLh6UYBWwm6y1Q'];
+        yield 'Solana address, lower case' => ['7v91n7iz9mnicl8wfg6cgsckyrxydqjlh6uybwwm6y1q'];
+        yield 'Cosmos account'             => ['cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu'];
+        yield 'Cosmos validator'           => ['cosmosvaloper1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwx'];
+        yield 'Cronos POS validator'       => ['crocncl1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwx'];
+        yield 'THORChain node'             => ['thor1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwx'];
+        yield 'Polkadot address'           => ['15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5'];
+        yield 'EVM address'                => ['0x00000000000000000000000000000000deadbeef'];
+        yield 'EVM address without 0x'     => ['00000000000000000000000000000000deadbeef'];
+        yield 'NEAR account of 64 hex'     => [str_repeat('98793cd91a3f870f', 4)];
+        yield 'short address format'       => ['1boatslrhtkngkdxeeobr76b5'];
+        yield 'address without a digit'    => [str_repeat('abcdefgh', 4)];
+        yield 'address inside a sentence'  => ['who runs cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu please'];
+        yield 'start of a hex address'     => ['0xdead'];
+        yield 'shortened, one character'   => ['0x0000…beef'];
+        yield 'shortened with dots'        => ['thor1qyp...5tpw'];
+        yield 'shortened Solana address'   => ['7v91…6y1q'];
+        yield 'name .eth'                  => ['somebody.eth'];
+        yield 'name .sol, capitals'        => ['Somebody.SOL'];
+        yield 'NEAR pool'                  => ['some-pool.poolv1.near'];
+        yield 'name inside a sentence'     => ['is somebody.eth here'];
+        yield 'email'                      => ['some.body+x@example.org'];
+        yield 'email inside a sentence'    => ['write to somebody@example.org now'];
+        yield 'email, other letters'       => ['jürgen@bücher.example'];
+        yield 'phone, plus sign'           => ['+1 (202) 555-0143'];
+        yield 'phone, nine digits'         => ['+298 20 12 34'];
+        yield 'phone, nine, thin spaces'   => ["+298\u{2009}20\u{2009}12\u{2009}34"];
+        yield 'phone, slash'               => ['0170/1234567'];
+        yield 'phone, no plus sign'        => ['202-555-0143'];
+        yield 'phone, one piece'           => ['2025550143'];
+        yield 'phone, dots'                => ['01.23.45.67.89'];
+        yield 'phone inside a sentence'    => ['call 202 555 0143 today'];
+        yield 'phone, thin spaces'         => ["+1\u{2009}202\u{2009}555\u{2009}0143"];
+        yield 'text that is not UTF-8'     => ["cosmos \xC3"];
+    }
+
+    #[DataProvider('neverRecorded')]
+    public function testATextThatNamesAPersonOrAWalletIsNeverRecorded(string $term): void
+    {
+        SearchTermsRepository::record('projects', $term, 1);
+        SearchTermsRepository::record('groups', $term, 0);
+
+        self::assertSame([], $this->wpdb->prepared, 'nothing may be written');
+        self::assertSame([], $this->wpdb->queries, 'nothing may be written');
+    }
+
+    public function testAnAddressBehindALongTextIsFoundBeforeTheCut(): void
+    {
+        $term = str_repeat('word ', 18) . 'cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu';
+        SearchTermsRepository::record('projects', $term, 0);
+
+        self::assertSame([], $this->wpdb->prepared);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function ordinaryTexts(): iterable
+    {
+        yield 'one word'            => ['cosmos'];
+        yield 'two words'           => ['cosmos validator'];
+        yield 'long word'           => ['internationalization'];
+        yield 'very long name'      => ['proofofstakevalidatorsunited'];
+        yield 'long name, a digit'  => ['validators4everybody'];
+        yield 'words with hyphens'  => ['blue-collar-crypto-validators-of-the-world-2026'];
+        yield 'handle'              => ['@somebody'];
+        yield 'web address'         => ['somebody.com'];
+        yield 'name with a dot'     => ['p2p.org'];
+        yield 'word near'           => ['near'];
+        yield 'near in a sentence'  => ['validators near me'];
+        yield 'ends like a name'    => ['solana.solutions'];
+        yield 'three dots'          => ['wait...what'];
+        yield 'date'                => ['2026-12-30'];
+        yield 'two years'           => ['2026 2027'];
+        yield 'small number'        => ['0x'];
+        yield 'version'             => ['v1.18.22'];
+        yield 'nft number'          => ['bad kids #9999'];
+        yield 'other letters'       => ['валидатор'];
+        yield 'number in a name'    => ['node1234567890x'];
+        yield 'number ends a name'  => ['node1234567890'];
+        yield 'one size by another' => ['100x1000'];
+    }
+
+    #[DataProvider('ordinaryTexts')]
+    public function testAnOrdinaryTextIsRecordedAsItIs(string $term): void
+    {
+        SearchTermsRepository::record('projects', $term, 3);
+
+        self::assertSame($term, $this->lastPrepared()['args'][0]);
     }
 
     public function testRecordSkipsEmptyTerm(): void
