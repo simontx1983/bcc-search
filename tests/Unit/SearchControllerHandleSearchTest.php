@@ -607,6 +607,32 @@ final class SearchControllerHandleSearchTest extends TestCase
     }
 
     /**
+     * The trust engine says apart from the claim whether its mark may be
+     * shown. Without that answer the claim decides, as before.
+     */
+    public function testAWithheldMarkIsNotShownAndThePageKeepsItsPlace(): void
+    {
+        $this->seedPage(1, 'ACME');
+        $this->seedPage(2, 'Acme');
+        $this->seedPage(3, 'Acme Tools');
+        $marks = function (?bool $shown): array {
+            TestCacheStore::reset();
+            $claimed = self::score(10.0, true) + ($shown === null ? [] : ['claim_mark_shown' => $shown]);
+            FakeScoreReadService::$scoresById = [1 => self::score(79.0, false), 2 => $claimed, 3 => self::score(1.0, false)];
+            $data = $this->dispatch('acme')->get_data();
+            self::assertIsArray($data);
+
+            return array_column($data['results'], 'is_claim_verified', 'page_id');
+        };
+
+        // assertSame on the map also pins the order: the claimed page first,
+        // the look-alike with far more trust below it.
+        self::assertSame([2 => true, 1 => false, 3 => false], $marks(null), 'no answer');
+        self::assertSame([2 => true, 1 => false, 3 => false], $marks(true));
+        self::assertSame([2 => false, 1 => false, 3 => false], $marks(false));
+    }
+
+    /**
      * F-54: each impostor spelling must land in the canonical page's
      * same-name bucket.
      *
