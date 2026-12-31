@@ -150,6 +150,15 @@ final class FailedReadKeepsTypedWordsOutTest extends TestCase
         yield 'double quotes'   => ['syntax error near "zebrafinch"', 'syntax error near ...'];
         yield 'backquotes'      => ['No such index `zebrafinch`', 'No such index ...'];
         yield 'apostrophe in it' => ["near 'zebrafinch's nest' at line 1", 'near ...'];
+        yield "Can't, whole"    => [
+            "Can't find FULLTEXT index matching the column list",
+            "Can't find FULLTEXT index matching the column list",
+        ];
+        yield "Can't, quoted"   => ["Can't find 'zebrafinch's nest'", "Can't find ..."];
+        yield "n't in the quote" => ["Table 'didn't zebrafinch' doesn't exist", 'Table ...'];
+        yield 'a quoted t'      => ["Unknown column 't' in 'zebrafinch'", 'Unknown column ...'];
+        yield 'quote after an n' => ["Unknown column'zebrafinch'", 'Unknown column...'];
+        yield 'and a t'         => ["Unknown column'tzebrafinch'", 'Unknown column...'];
         yield 'starts quoted'   => ["'zebrafinch' is not allowed", '...'];
     }
 

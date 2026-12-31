@@ -92,9 +92,9 @@ final class SearchReads
             $wpdb->suppress_errors($printed);
 
             $error = (string) $wpdb->last_error;
-            $end   = strcspn($error, '\'"`');
-            if ($end < strlen($error)) {
-                $wpdb->last_error = substr($error, 0, $end) . '...';
+            // The apostrophe of "Can't" or "doesn't" is no quotation mark.
+            if (preg_match('/["`]|(?<!n)\'|\'(?!t\b)/i', $error, $mark, PREG_OFFSET_CAPTURE) === 1) {
+                $wpdb->last_error = substr($error, 0, $mark[0][1]) . '...';
             }
         }
     }
