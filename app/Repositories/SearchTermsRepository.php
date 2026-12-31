@@ -15,7 +15,8 @@ if (!defined('ABSPATH')) {
  * is never linked to who searched it. This is what makes "top searches"
  * and "zero-result terms" reports readable without turning the query log
  * into PII (the codebase keeps query text out of logs for exactly that
- * reason; this store is the aggregate exception, not a log).
+ * reason; this store is the aggregate exception, not a log). Only
+ * short, ordinary words are stored: {@see self::NEVER_RECORDED}.
  *
  * The term is already `mb_strtolower(trim(...))`-normalized by the caller
  * (the same normalization the cache fingerprints use); junk / low-entropy
@@ -55,6 +56,44 @@ final class SearchTermsRepository
      * at the one caller.
      */
     private const UNRECORDED_VERTICALS = ['users'];
+
+    /**
+     * Texts that are never recorded, whoever searched. The statistics keep
+     * short, ordinary words: no wallet or validator address, no wallet name,
+     * no email address, no full phone number and no long text. A text is
+     * refused when it CONTAINS one. {@see self::isNeverRecorded()} is the
+     * only reader.
+     *
+     * When unsure, a text is refused: one missing term costs a statistic.
+     *
+     * @var list<string>
+     */
+    private const NEVER_RECORDED = [
+        // Six words or more, whatever stands between them. A number on its
+        // own is not a word.
+        '/(?:\p{L}[\p{L}\p{M}\p{N}\'\x{2019}]*+[^\p{L}]++){5}\p{L}/u',
+        // An address: 32 letters and digits in one piece, or 25 with a digit
+        // among them (the short formats). No chain list to keep up to date.
+        '/[a-z0-9]{32}/i',
+        '/(?=[a-z]*[0-9])[a-z0-9]{25}/i',
+        // The start of an address: a chain's prefix, a 1 and eight of the
+        // characters such addresses use; or 0x and four.
+        '/[a-z]{2}1(?=[0-9]*[a-z])[02-9ac-hj-np-z]{8}/i',
+        '/(?<![a-z0-9])0x[0-9a-f]{4}/i',
+        // An address shortened in the middle points at the wallet as well as
+        // a whole one. The ends that show often have no digit.
+        '/[a-z0-9]{3}\p{Z}*(?:[\x{2026}\x{22EF}]|\.{2,}|\*{2,})\p{Z}*[a-z0-9]{2}/iu',
+        // A wallet name.
+        '/[^\s.]\.(?:eth|sol|near|testnet|tg|osmo|stars|inj)(?![\p{L}\p{N}])/iu',
+        // An email address, also one that is still being typed. "@name" with
+        // nothing before it is a handle.
+        '/[^\s@\x{FF20}][@\x{FF20}]|\S\s+[@\x{FF20}]\s*[^\s@\x{FF20}]+\.[^\s@\x{FF20}]{2}/u',
+        // A phone number: 8 digits or more after a plus sign, 10 or more
+        // without one (a card or account number too). A date or two years in
+        // a row have 8.
+        '/\+(?:[\p{Z}\p{Cf}()\[\]._\/\x{B7}\x{2022}\p{Pd}]*\p{Nd}){8}/u',
+        '/(?<![\p{L}\p{N}])\p{Nd}(?:[\p{Z}\p{Cf}()\[\]._\/\x{B7}\x{2022}\p{Pd}]*\p{Nd}){9}/u',
+    ];
 
     /** Prune batch size + per-tick iteration cap (mirrors bcc_core_rl_cleanup). */
     private const PRUNE_BATCH      = 1000;
@@ -156,8 +195,9 @@ final class SearchTermsRepository
      * `hits` and refreshes the last-seen `result_count`.
      *
      * Callers pass the ALREADY-normalized term (`mb_strtolower(trim($q))`).
-     * Empty terms (e.g. trending, which has no query) are ignored. Never
-     * throws — analytics must not be able to break a search.
+     * Empty terms (e.g. trending, which has no query) are ignored, and so is
+     * everything NEVER_RECORDED names. Never throws — analytics must not be
+     * able to break a search.
      */
     public static function record(string $vertical, string $normTerm, int $resultCount): void
     {
@@ -169,6 +209,10 @@ final class SearchTermsRepository
         try {
             $normTerm = trim($normTerm);
             if ($normTerm === '' || $vertical === '') {
+                return;
+            }
+            // Before the cut to TERM_MAXLEN, which could take a text apart.
+            if (self::isNeverRecorded($normTerm)) {
                 return;
             }
             if (!get_option(self::INSTALLED_OPTION)) {
@@ -201,6 +245,20 @@ final class SearchTermsRepository
                 ]);
             }
         }
+    }
+
+    /** Does the text contain anything NEVER_RECORDED names? */
+    private static function isNeverRecorded(string $term): bool
+    {
+        foreach (self::NEVER_RECORDED as $pattern) {
+            // 0 = read and not found. false = the text could not be read
+            // (broken UTF-8), and what cannot be read is not kept.
+            if (preg_match($pattern, $term) !== 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
