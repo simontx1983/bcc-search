@@ -20,11 +20,17 @@ namespace {
         define('HOUR_IN_SECONDS', 3600);
     }
 
+    require_once __DIR__ . '/wpdb-failed-statement.php';
+
     /** Recording $wpdb double: captures prepare() templates + args and query() text. */
     final class SearchTermsFakeWpdb
     {
+        use BccWpdbFailedStatement;
+
         public string $prefix     = 'wp_';
         public string $last_error = '';
+        /** @var mixed */
+        public $last_result       = [];
 
         /** @var list<array{sql: string, args: list<mixed>}> */
         public array $prepared = [];
@@ -42,9 +48,12 @@ namespace {
             return $query;
         }
 
-        public function query(string $query): int
+        public function query(string $query): int|false
         {
             $this->queries[] = $query;
+            if ($this->statementFails($query)) {
+                return false;
+            }
             return 1;
         }
 

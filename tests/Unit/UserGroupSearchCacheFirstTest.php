@@ -216,4 +216,34 @@ final class UserGroupSearchCacheFirstTest extends TestCase
         UserSearchGenStore::$serviceThrows = null;
         self::assertSame(200, $this->searchUsers()->get_status());
     }
+
+    // WordPress no longer writes a failed read to its own log: these lines are the only report of it.
+
+    public function testAFailedMemberReadIsReportedOnceWithoutTheTypedWords(): void
+    {
+        require_once dirname(__DIR__) . '/Stubs/recording-logger-stub.php';
+        UserSearchGenStore::$serviceThrows = 'UserSearchRepository::publicIdentities users';
+
+        self::assertSame(503, $this->searchUsers('zebrafinch')->get_status());
+
+        self::assertSame([[
+            'error',
+            '[bcc-search] user search failed',
+            ['error' => 'UserSearchRepository::publicIdentities users'],
+        ]], \BCC\Core\Log\Logger::$lines);
+    }
+
+    public function testAFailedCommunityReadIsReportedOnceWithoutTheTypedWords(): void
+    {
+        require_once dirname(__DIR__) . '/Stubs/recording-logger-stub.php';
+        UserSearchGenStore::$groupsThrow = 'GroupSearchRepository::search query failed';
+
+        self::assertSame(503, $this->searchGroups('zebrafinch')->get_status());
+
+        self::assertSame([[
+            'error',
+            '[bcc-search] group search failed',
+            ['error' => 'GroupSearchRepository::search query failed'],
+        ]], \BCC\Core\Log\Logger::$lines);
+    }
 }

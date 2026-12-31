@@ -39,6 +39,9 @@ namespace BCC\Search\Tests\Stubs {
         /** F-432: when set, UserSearchService::search() throws a RuntimeException with this message. */
         public static ?string $serviceThrows = null;
 
+        /** The same for GroupSearchService::search(). */
+        public static ?string $groupsThrow = null;
+
         /** S-050a: what Throttle::allow() answers. */
         public static bool $throttleAllow = true;
 
@@ -60,6 +63,7 @@ namespace BCC\Search\Tests\Stubs {
             self::$getKeys = [];
             self::$viewerId = 0;
             self::$serviceThrows = null;
+            self::$groupsThrow = null;
             self::$throttleAllow = true;
             self::$serviceResultCount = 1;
             self::$serviceCalls = [];
@@ -142,6 +146,9 @@ namespace BCC\Search\Services {
             public function search(string $q, int $limit): array
             {
                 UserSearchGenStore::$groupCalls[] = [$q, $limit];
+                if (UserSearchGenStore::$groupsThrow !== null) {
+                    throw new \RuntimeException(UserSearchGenStore::$groupsThrow);
+                }
                 return [
                     'results' => [['id' => 9, 'name' => 'Group']],
                     'meta'    => ['count' => 1, 'query' => $q],

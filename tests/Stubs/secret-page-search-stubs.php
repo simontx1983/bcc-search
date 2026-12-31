@@ -46,9 +46,14 @@ namespace {
         }
     }
 
+    require_once __DIR__ . '/wpdb-failed-statement.php';
+
     final class BccSecretPageSearchFakeWpdb
     {
+        use BccWpdbFailedStatement;
+
         public string $posts      = 'wp_posts';
+        public string $users      = 'wp_users';
         public string $postmeta   = 'wp_postmeta';
         public string $prefix     = 'wp_';
         public string $last_error = '';
@@ -148,6 +153,10 @@ namespace {
         public function query(string $query)
         {
             $this->sent[] = $query;
+
+            if ($this->statementFails($query)) {
+                return false;
+            }
 
             if ($this->bailOnMatch && str_contains($query, 'MATCH(')) {
                 // last_result DELIBERATELY untouched, last_error EMPTY.

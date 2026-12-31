@@ -199,7 +199,10 @@ namespace {
     }
 
     if (!isset($GLOBALS['wpdb'])) {
+        require_once __DIR__ . '/wpdb-failed-statement.php';
         $GLOBALS['wpdb'] = new class {
+            use \BccWpdbFailedStatement;
+
             public string $users      = 'wp_users';
             public string $usermeta   = 'wp_usermeta';
             public string $last_error = '';
