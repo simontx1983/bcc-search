@@ -159,16 +159,27 @@ final class GroupSearchServiceTest extends TestCase
         }
     }
 
-    public function testSlugIsRawurlencodedAndEmptySlugFallsBackToListRoute(): void
+    public function testTheUrlUsesTheSlugAsStored(): void
     {
-        $out = $this->searchWith(
-            new GroupDTO(1, 'Spaced', 'a b', null, null, null),
-            new GroupDTO(2, 'Slugless', '', null, null, 'hall'),
+        // As sanitize_title() stores them.
+        $slugs = ['node_runners', 'solana-%f0%9f%9a%80', '%d1%83%d0%b7%d0%b5%d0%bb', '_first'];
+        $out   = $this->searchWith(
+            ...array_map(static fn (string $slug): GroupDTO => new GroupDTO(1, 'Name', $slug, null, null, null), $slugs),
         )['results'];
 
-        self::assertSame('/communities/a%20b', $out[0]['group_url']);
-        // Empty slug: list route, never a broken detail link.
-        self::assertSame('/communities', $out[1]['group_url']);
+        self::assertSame($slugs, array_column($out, 'slug'));
+        self::assertSame(
+            array_map(static fn (string $slug): string => '/communities/' . $slug, $slugs),
+            array_column($out, 'group_url'),
+        );
+    }
+
+    public function testEmptySlugFallsBackToListRoute(): void
+    {
+        // Never a broken detail link.
+        $out = $this->searchWith(new GroupDTO(2, 'Slugless', '', null, null, 'hall'))['results'];
+
+        self::assertSame('/communities', $out[0]['group_url']);
     }
 
     public function testResultKeysAreExactlyThePublicShape(): void
