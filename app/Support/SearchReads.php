@@ -62,6 +62,44 @@ final class SearchReads
     use \BCC\Core\Repositories\ProbesReads;
 
     /**
+     * Run one statement so that what somebody typed stays out of the logs
+     * when it fails.
+     *
+     * wpdb writes a failed statement to the PHP error log in full unless told
+     * not to, so that line is off while $statement runs and back afterwards,
+     * exceptions included. And the database's own sentence can quote the
+     * statement, so `last_error` is cut at the first quotation mark: every
+     * later reader of it gets the short form. It is never emptied, so a
+     * failure stays visible as one.
+     *
+     * ⚠ The caller has to report the failure, because WordPress no longer
+     * does. Every method here does so by throwing, or by answering null.
+     *
+     * @template T
+     * @param  callable(): T $statement
+     * @return T
+     */
+    public static function quietly(callable $statement): mixed
+    {
+        global $wpdb;
+
+        // An error left over from an earlier statement is not this one's.
+        $wpdb->last_error = '';
+        $printed          = $wpdb->suppress_errors(true);
+        try {
+            return $statement();
+        } finally {
+            $wpdb->suppress_errors($printed);
+
+            $error = (string) $wpdb->last_error;
+            // The apostrophe of "Can't" or "doesn't" is no quotation mark.
+            if (preg_match('/["`]|(?<!n)\'|\'(?!t\b)/i', $error, $mark, PREG_OFFSET_CAPTURE) === 1) {
+                $wpdb->last_error = substr($error, 0, $mark[0][1]) . '...';
+            }
+        }
+    }
+
+    /**
      * Run a SELECT and return its rows as associative arrays, or THROW.
      *
      * Replaces `$rows = $wpdb->get_results($sql, ARRAY_A);` immediately
@@ -77,7 +115,7 @@ final class SearchReads
      */
     public static function rowsOrThrow(string $sql, string $context): array
     {
-        $rows = self::trustedRowsAssoc($sql);
+        $rows = self::rowsOrNull($sql);
         if ($rows === null) {
             self::fail($context);
         }
@@ -135,7 +173,7 @@ final class SearchReads
      */
     public static function rowsOrNull(string $sql): ?array
     {
-        return self::trustedRowsAssoc($sql);
+        return self::quietly(static fn (): ?array => self::trustedRowsAssoc($sql));
     }
 
     /**
@@ -152,7 +190,7 @@ final class SearchReads
      */
     public static function objectsOrThrow(string $sql, string $context): array
     {
-        $rows = self::trustedRows($sql);
+        $rows = self::quietly(static fn (): ?array => self::trustedRows($sql));
         if ($rows === null) {
             self::fail($context);
         }

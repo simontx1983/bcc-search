@@ -89,7 +89,11 @@ final class GroupSearchRepositorySqlTest extends TestCase
 
     private function makeFakeWpdb(): object
     {
+        require_once dirname(__DIR__) . '/Stubs/wpdb-failed-statement.php';
+
         return new class {
+            use \BccWpdbFailedStatement;
+
             public string $posts      = 'wp_posts';
             public string $postmeta   = 'wp_postmeta';
             public string $last_error = '';

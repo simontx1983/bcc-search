@@ -32,6 +32,8 @@ final class SearchTermsRepositorySqlTest extends TestCase
     {
         parent::setUp();
         require_once __DIR__ . '/../Stubs/search-terms-env-stub.php';
+        // record() writes through SearchReads, which uses this bcc-core trait.
+        \BCC\Search\Tests\Support\CoreSibling::require('src/Repositories/ProbesReads.php');
         $GLOBALS['__bcc_terms_opts']    = ['bcc_search_terms_installed' => 1];
         $GLOBALS['__bcc_terms_dbdelta'] = [];
         $this->wpdb      = new \SearchTermsFakeWpdb();
@@ -111,6 +113,7 @@ final class SearchTermsRepositorySqlTest extends TestCase
         yield 'shortened, middle dots'     => ['hxkq⋯wmyt'];
         yield 'shortened, stars'           => ['hxkq***wmyt'];
         yield 'start of an address'        => ['cosmos1qypqxpq9qcrsszg2p'];
+        yield 'eight letters of it'        => ['cosmos1qypqxpq9'];
         yield 'words around three dots'    => ['wait...what'];
         yield 'name .eth'                  => ['somebody.eth'];
         yield 'name .sol, capitals'        => ['Somebody.SOL'];
@@ -134,6 +137,7 @@ final class SearchTermsRepositorySqlTest extends TestCase
         yield 'phone, nine digits'         => ['+298 20 12 34'];
         yield 'phone, nine, thin spaces'   => ["+298\u{2009}20\u{2009}12\u{2009}34"];
         yield 'phone, eight digits'        => ['+500 12345'];
+        yield 'phone, plus, invisible'     => ["+500\u{200B}12345"];
         yield 'phone, slash'               => ['0170/1234567'];
         yield 'phone, no plus sign'        => ['202-555-0143'];
         yield 'phone, one piece'           => ['2025550143'];
@@ -230,6 +234,33 @@ final class SearchTermsRepositorySqlTest extends TestCase
         SearchTermsRepository::record('projects', $term, 3);
 
         self::assertSame($term, $this->lastPrepared()['args'][0]);
+    }
+
+    public function testAFailedWriteIsReportedWithoutTheTermAndBreaksNothing(): void
+    {
+        require_once dirname(__DIR__) . '/Stubs/recording-logger-stub.php';
+        $this->wpdb->failsOn   = 'INSERT';
+        $this->wpdb->failsWith = "Data too long for column 'zebrafinch'";
+        $logFile = (string) tempnam(sys_get_temp_dir(), 'bcc-terms-log');
+        $prevLog = (string) ini_get('error_log');
+        ini_set('error_log', $logFile);
+
+        try {
+            SearchTermsRepository::record('projects', 'zebrafinch', 3);
+        } finally {
+            ini_set('error_log', $prevLog);
+        }
+        $wordPress = (string) file_get_contents($logFile);
+        @unlink($logFile);
+
+        self::assertCount(1, $this->wpdb->queries, 'the write was tried');
+        self::assertSame('', $wordPress, 'WordPress wrote the statement');
+        self::assertSame([[
+            'warning',
+            '[bcc-search] search-terms record failed',
+            ['error' => 'the sample was not written: Data too long for column ...'],
+        ]], \BCC\Core\Log\Logger::$lines);
+        self::assertFalse($this->wpdb->suppress_errors);
     }
 
     public function testRecordSkipsEmptyTerm(): void

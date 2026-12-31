@@ -375,6 +375,39 @@ final class SearchControllerHandleSearchTest extends TestCase
         self::assertStringNotContainsString('rate-limited', (string) $body['message']);
     }
 
+    /**
+     * WordPress no longer writes a failed search read to its own log, so the
+     * controller's line is the only report of it.
+     */
+    public function testEveryFailedReadIsReportedOnceWithoutTheTypedWords(): void
+    {
+        require_once dirname(__DIR__) . '/Stubs/recording-logger-stub.php';
+        $this->seedPage(1, 'Zebrafinch');
+        SearchRepository::$fallbackIds = [1];
+        $trending = static fn () => (new SearchController())->handle_search(new \WP_REST_Request(['trending' => '1']));
+        $search   = fn () => $this->dispatch('zebrafinch');
+
+        foreach ([
+            ['categoriesThrow', $search, 'getCategories failed', 'stub: getCategories failure'],
+            ['searchThrows', $search, 'searchCandidates failed', 'stub: searchCandidates failure'],
+            ['hydrateThrows', $search, 'hydratePages failed', 'stub: hydratePages failure'],
+            ['categoriesThrow', $trending, 'trending getCategories failed', 'stub: getCategories failure'],
+            ['fallbackThrows', $trending, 'trending fallback query failed', 'stub: fallback failure'],
+            ['hydrateThrows', $trending, 'trending hydratePages failed', 'stub: hydratePages failure'],
+        ] as [$fault, $request, $line, $reason]) {
+            \BCC\Core\Log\Logger::$lines = [];
+            SearchRepository::${$fault}   = true;
+
+            self::assertSame(503, $request()->get_status(), $line);
+
+            SearchRepository::${$fault} = false;
+            self::assertSame(
+                [['error', '[bcc-search] ' . $line, ['error' => $reason]]],
+                \BCC\Core\Log\Logger::$lines
+            );
+        }
+    }
+
     public function testAFailedTrendingRebuildServesTheStaleEntry(): void
     {
         SearchRepository::$fallbackIds = [1];

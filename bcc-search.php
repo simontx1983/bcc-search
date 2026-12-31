@@ -357,8 +357,8 @@ add_filter('bcc_developer_panels', function (array $panels): array {
                 echo '</tbody></table>';
             };
 
-            echo '<p style="color:var(--bcc-text-secondary);">Aggregate search samples (sampled on cache rebuilds; no user linkage). '
-                . 'Project and group searches only — people searches are never recorded. Kept '
+            echo '<p style="color:var(--bcc-text-secondary);">Short searches for pages and communities, without who searched. '
+                . 'The search page looks for members with the same words, so a member\'s name can be among them. Kept '
                 . (int) \BCC\Search\Repositories\SearchTermsRepository::RETENTION_DAYS . ' days.</p>';
             $render_rising($rising);
             $render_table('Zero-result terms — last 30 days (content gaps)', $zero30, true);

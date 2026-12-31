@@ -2,6 +2,8 @@
 
 namespace BCC\Search\Repositories;
 
+use BCC\Search\Support\SearchReads;
+
 if (!defined('ABSPATH')) {
     exit;
 }
@@ -225,7 +227,7 @@ final class SearchTermsRepository
             $table = self::table();
 
             // gmdate = UTC, consistent with the rest of BCC's day/clock handling.
-            $wpdb->query($wpdb->prepare(
+            $sql   = (string) $wpdb->prepare(
                 "INSERT INTO {$table} (norm_term, vertical, day, result_count, hits, updated_at)
                  VALUES (%s, %s, %s, %d, 1, %s)
                  ON DUPLICATE KEY UPDATE
@@ -237,7 +239,13 @@ final class SearchTermsRepository
                 gmdate('Y-m-d'),
                 max(0, $resultCount),
                 gmdate('Y-m-d H:i:s')
-            ));
+            );
+
+            // The statement holds the term, so WordPress must not log it;
+            // the line below reports the failure without it.
+            if (SearchReads::quietly(static fn () => $wpdb->query($sql)) === false) {
+                throw new \RuntimeException('the sample was not written: ' . $wpdb->last_error);
+            }
         } catch (\Throwable $e) {
             if (class_exists('\\BCC\\Core\\Log\\Logger')) {
                 \BCC\Core\Log\Logger::warning('[bcc-search] search-terms record failed', [
@@ -397,8 +405,7 @@ final class SearchTermsRepository
 
         // F-53: people-search ('users') rows recorded before that vertical was
         // switched off are removed on the next run, not left to age out over
-        // 30 days while the panel says they are never recorded. Bounded; a
-        // no-op once they are gone. Fixed literal, no input.
+        // 30 days. Bounded; a no-op once they are gone. Fixed literal, no input.
         $total = (int) $wpdb->query("DELETE FROM {$table} WHERE vertical = 'users' LIMIT 10000");
         for ($i = 0; $i < self::PRUNE_MAX_ITERS; $i++) {
             $deleted = (int) $wpdb->query($wpdb->prepare(
