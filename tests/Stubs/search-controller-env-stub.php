@@ -103,6 +103,38 @@ namespace BCC\Search\Tests\Stubs {
         }
     }
 
+    /** bcc-trust's answer for the chains of validator pages. */
+    final class FakeValidatorChainRead
+    {
+        /** @var array<int, string> */
+        public static array $names = [];
+
+        /** @var list<list<int>> the ids of every call */
+        public static array $calls = [];
+
+        public static bool $throw = false;
+
+        /**
+         * @param list<int> $pageIds
+         * @return array<int, string>
+         */
+        public function chainNamesForPages(array $pageIds): array
+        {
+            self::$calls[] = $pageIds;
+            if (self::$throw) {
+                throw new \RuntimeException('stub: chain read failure');
+            }
+            return array_intersect_key(self::$names, array_flip($pageIds));
+        }
+
+        public static function reset(): void
+        {
+            self::$names = [];
+            self::$calls = [];
+            self::$throw = false;
+        }
+    }
+
     TestCacheStore::reset();
 }
 
@@ -129,6 +161,12 @@ namespace BCC\Core {
             public static function resolveScoreReadService(): \BCC\Search\Tests\Stubs\FakeScoreReadService
             {
                 return new \BCC\Search\Tests\Stubs\FakeScoreReadService();
+            }
+
+            /** Asked only where the contract exists: a test that wants it loads validator-chain-contract-stub.php. */
+            public static function resolveValidatorChainRead(): \BCC\Search\Tests\Stubs\FakeValidatorChainRead
+            {
+                return new \BCC\Search\Tests\Stubs\FakeValidatorChainRead();
             }
 
             /** F-24: 'real' unless a test simulates an unbound trust engine. */
@@ -251,7 +289,7 @@ namespace BCC\Search\Repositories {
             /**
              * Mirrors the production ORDER BY FIELD(...) contract: rows come
              * back in the order of $ids, holes (unknown IDs) skipped, batch
-             * hard-capped at 50.
+             * hard-capped at 100.
              *
              * @param int[] $ids
              * @return list<\BCC\Search\DTO\PageHydratedDTO>
@@ -263,7 +301,7 @@ namespace BCC\Search\Repositories {
                     throw new \RuntimeException('stub: hydratePages failure');
                 }
                 $out = [];
-                foreach (array_slice($ids, 0, 50) as $id) {
+                foreach (array_slice($ids, 0, 100) as $id) {
                     if (isset(self::$pagesById[$id])) {
                         $out[] = self::$pagesById[$id];
                     }
