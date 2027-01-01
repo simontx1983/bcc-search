@@ -72,6 +72,15 @@ final class SearchRepositoryPrivacySqlTest extends TestCase
         self::assertStringContainsString('p.ID IN (5,6)', $sql);
     }
 
+    public function testHydrationReadsAtMostAHundredPages(): void
+    {
+        SearchRepository::hydratePages(range(1, 101));
+
+        $sql = $this->onlyPageRead();
+        self::assertStringContainsString('p.ID IN (' . implode(',', range(1, 100)) . ')', $sql);
+        self::assertStringContainsString('LIMIT 100', $sql);
+    }
+
     public function testCandidateSearchAppliesTheSharedRule(): void
     {
         SearchRepository::searchCandidates('ab', '', 10);
